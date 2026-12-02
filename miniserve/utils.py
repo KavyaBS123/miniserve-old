@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import platform
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -33,7 +34,9 @@ def git_hash() -> str:
             .strip()
         )
     except Exception:
-        return "unknown"
+        # Source zips made by `make kaggle-zip` carry the hash in a GIT_HASH file.
+        f = Path(__file__).resolve().parent.parent / "GIT_HASH"
+        return f.read_text().strip() if f.exists() else "unknown"
 
 
 def env_info() -> dict[str, Any]:

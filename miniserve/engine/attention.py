@@ -12,10 +12,12 @@ Three cases share this one representation:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
 
+from miniserve.kernels import cache_ops, paged_attention
 from miniserve.kernels.reference import (
     paged_attention_reference,
     prefill_attention_sdpa,
@@ -79,11 +81,24 @@ def build_attention_metadata(
     )
 
 
+def _backend() -> str:
+    # "auto" (default): Triton on CUDA when available, else PyTorch reference.
+    # "reference": force the PyTorch path (ablations / debugging).
+    return os.environ.get("MINISERVE_ATTN_BACKEND", "auto")
+
+
+def use_triton(t: torch.Tensor) -> bool:
+    return t.is_cuda and paged_attention.HAS_TRITON and _backend() != "reference"
+
+
 def write_kv(
     k: torch.Tensor, v: torch.Tensor, kv_cache: torch.Tensor, meta: AttentionMetadata
 ) -> None:
     """kv_cache: one layer's cache, [2, NB, BS, Hkv, D]."""
-    write_kv_reference(k, v, kv_cache[0], kv_cache[1], meta.slot_mapping)
+    if use_triton(k):
+        cache_ops.write_kv_triton(k, v, kv_cache[0], kv_cache[1], meta.slot_mapping)
+    else:
+        write_kv_reference(k, v, kv_cache[0], kv_cache[1], meta.slot_mapping)
 
 
 def attention(
@@ -98,6 +113,10 @@ def attention(
     write_kv(k, v, kv_cache, meta)
     if meta.is_prefill:
         return prefill_attention_sdpa(q, k, v, meta.q_lens, scale)
+    if meta.is_decode and use_triton(q):
+        return paged_attention.paged_attention_decode(
+            q, kv_cache[0], kv_cache[1], meta.block_tables, meta.context_lens_t, scale
+        )
     return paged_attention_reference(
         q, kv_cache[0], kv_cache[1], meta.block_tables, meta.q_lens, meta.context_lens, scale
     )

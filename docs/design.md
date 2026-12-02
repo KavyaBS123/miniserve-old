@@ -66,13 +66,62 @@ instead of silently ignoring them.
 parity is checked at every position over many steps, not only on the first logits.
 
 ## Block manager
-_(M2)_
+
+`BlockAllocator` keeps a FIFO free list and a ref count per physical block.
+`BlockTable` maps a sequence's logical blocks to physical ones:
+- `append_tokens(n)` allocates only when a block boundary is crossed;
+- `fork()` shares every block (ref count +1);
+- appending into a *shared, partially filled* last block first copies it (copy-on-write)
+  and returns `(src, dst)` pairs that the engine applies to the GPU cache with `copy_blocks`;
+- `truncate(n)` frees whole blocks past token `n` (speculative-decoding rollback).
+
+Every mutation is all-or-nothing: the table checks `blocks_needed()` against the free count
+*before* touching anything, so `OutOfBlocksError` leaves no half-allocated state.
+**Why:** paging bounds waste to under one block per sequence (vs. reserving `max_model_len`
+per request in a contiguous cache). Ref counts make fork/beam/prefix sharing cheap, and the
+all-or-nothing contract keeps the scheduler's preemption logic simple: on failure it can
+preempt and retry without undoing anything. A leak test runs 1,000 random lifecycles and
+checks the ref-count invariants after every operation.
+
+The block table stays in Python (lists) and is turned into a padded `int32` tensor once per
+step. **Why:** the scheduler needs cheap mutation and the kernel needs a dense array, so
+the conversion happens once at the boundary between them.
+
+## KV cache sizing
+
+After the weights load, one dummy prefill of `max_num_batched_tokens` measures peak
+activation memory. The KV cache then gets `total * gpu_memory_utilization - peak`, divided by
+`2 * layers * block_size * kv_heads * head_dim * dtype_bytes` per block.
+**Why:** a measured peak adapts to the model, dtype and batch budget automatically. The
+`1 - utilization` slack covers the CUDA context and fragmentation, which torch's allocator
+counters can't see.
 
 ## Scheduler state machine
 _(M3)_
 
-## Paged-attention kernel
-_(M2)_
+## Paged-attention kernel (Triton)
+
+Decode kernel grid = `(num_seqs, num_query_heads)`. Each program loads its query vector,
+maps `kv_head = q_head // group` (GQA), walks the sequence's block table one
+`[block_size, head_dim]` tile at a time (masking positions past `context_len` in the last
+block), and keeps an online-softmax running max, sum and accumulator in fp32. It never
+materializes the full score vector, so memory per program is O(block_size * head_dim)
+regardless of context length. A second kernel (`cache_ops.py`, grid `(tokens, kv_heads)`)
+scatters new K and V into their slots in one launch and accepts strided K/V straight
+from the fused QKV split.
+**Why this shape:** it is the simplest correct paged kernel and maps one-to-one onto the
+math, which makes it easy to explain and to test against the reference. Known costs: with
+GQA each KV tile is re-read by `group` programs, and a single long sequence occupies
+only `num_heads` programs (low occupancy at batch 1). Grouping queries per KV head and
+splitting long contexts (FlashDecoding) are the next optimizations.
+
+Prefill uses PyTorch SDPA (FlashAttention or memory-efficient backends where the GPU
+supports them) on the fresh K/V instead of a custom kernel. **Why:** prefill is
+compute-bound and well served by existing fused kernels. The paged layout matters for
+decode, where K/V must be read back from scattered blocks.
+
+`MINISERVE_ATTN_BACKEND=reference` forces the PyTorch path. **Why:** it gives the
+paged vs. reference ablation and a fallback for debugging, with no code changes.
 
 ## Speculative decoding: math and rollback
 _(M5)_

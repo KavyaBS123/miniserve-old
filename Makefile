@@ -2,7 +2,7 @@ PY ?= .venv/bin/python
 MODEL ?= Qwen/Qwen2.5-1.5B-Instruct
 PORT ?= 8000
 
-.PHONY: install install-gpu test test-gpu lint typecheck check serve bench docker-build docker-run clean
+.PHONY: kaggle-zip install install-gpu test test-gpu lint typecheck check serve bench docker-build docker-run clean
 
 install:            ## CPU dev install (macOS / CI)
 	$(PY) -m pip install -e ".[dev]"
@@ -39,3 +39,9 @@ docker-run:
 
 clean:
 	rm -rf .pytest_cache .mypy_cache .ruff_cache build dist *.egg-info
+
+kaggle-zip:         ## Zip the committed tree for upload as a Kaggle Dataset
+	mkdir -p dist && rm -f dist/miniserve.zip
+	git rev-parse --short HEAD > GIT_HASH
+	git archive --prefix=miniserve/ --add-file=GIT_HASH -o dist/miniserve.zip HEAD
+	rm -f GIT_HASH

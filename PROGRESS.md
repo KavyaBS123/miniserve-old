@@ -24,8 +24,8 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
 |----|-----------|--------|
 | M0 | Skeleton, packaging, CI, test harness, docs scaffolding | ✅ done |
 | M1 | Model (RMSNorm/RoPE/GQA/SwiGLU, safetensors loader) + HF parity tests | ✅ done (CPU fp32; fp16 GPU pending) |
-| M2 | Paged KV cache: BlockAllocator, BlockTable (CoW fork), Triton decode kernel + reference | ⏭ next |
-| M3 | Sampler, scheduler (continuous batching, preemption), sync + async engine | ☐ |
+| M2 | Paged KV cache: BlockAllocator, BlockTable (CoW fork), Triton decode kernel + reference | ✅ CPU parts done; ⏳ GPU kernel tests not yet run |
+| M3 | Sampler, scheduler (continuous batching, preemption), sync + async engine | ⏭ next |
 | M4 | OpenAI-compatible FastAPI server (SSE streaming, /metrics), Docker | ☐ |
 | M5 | Speculative decoding (draft cache, multi-query verify, rejection sampling, rollback) | ☐ |
 | M6 | Benchmarks vs vLLM + ablations + profile (GPU required) | ☐ |
@@ -62,17 +62,42 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
     batched paged decode): `max|dlogit|=7.582e-05`, `greedy_mismatches=[]`, 1 passed (264 s).
   - Not yet run: fp16 on CUDA (Kaggle T4), and the 1.5B model.
 
+### M2 — paged KV cache + Triton kernels
+- `engine/kv_cache.py`: `BlockAllocator` (FIFO free list, ref counts, double-free detection),
+  `BlockTable` (boundary-only allocation, `fork` with copy-on-write, `truncate` for spec
+  rollback, all-or-nothing `OutOfBlocksError`), `copy_blocks`, `bytes_per_block`,
+  `profile_num_blocks` (dummy prefill measures peak activations; rest of
+  `total*util` goes to blocks).
+- `kernels/paged_attention.py`: Triton decode kernel, grid (batch, q_head), GQA mapping,
+  online softmax, masked last block, non-power-of-2 head_dim via padded BLOCK_D.
+- `kernels/cache_ops.py`: Triton K/V scatter (one launch for K and V, strided input OK).
+- `engine/attention.py`: uses Triton on CUDA when available; `MINISERVE_ATTN_BACKEND=reference`
+  forces the PyTorch path (used for the ablation).
+- `scripts/kaggle_gpu_check.sh` + `docs/KAGGLE.md` + `make kaggle-zip`: one command on Kaggle
+  runs all GPU tests and fp16 parity (0.5B and 1.5B) and saves logs to `bench/results/`.
+- **Evidence (2026-12-02, Mac CPU):** `pytest -m "not slow"`: 22 passed, 46 skipped (GPU).
+  The leak stress test (3 seeds x 1,000 lifecycles, invariants checked after every op) passes,
+  and out-of-blocks raises with state unchanged.
+- **NOT yet run (needs Kaggle):** the 46 GPU tests (kernel vs reference over 5 head
+  configs x 2 block sizes x 4 seeds; cache write; Triton vs reference end-to-end greedy;
+  memory profiling) and fp16 HF parity. **The Triton code has never been compiled.**
+  Expect possible first-run fixes.
+
 ## In progress
 - —
 
-## Next (M2)
-1. `engine/kv_cache.py`: `BlockAllocator` (free list, ref counts), `BlockTable`
-   (append_token, fork with copy-on-write, truncate for spec rollback), memory-based sizing.
-2. `kernels/paged_attention.py`: Triton decode kernel (grid = batch x query head, online
-   softmax, GQA mapping); `kernels/cache_ops.py`: Triton K/V write.
-3. Tests: 1,000-lifecycle leak stress test, out-of-blocks raises an error, and the kernel
-   vs the reference (`gpu`-marked).
-4. `scripts/kaggle_gpu_check.ipynb`/`.sh` to run the GPU suite on Kaggle in one go.
+## Next (M3)
+1. `engine/sequence.py`: Sequence/SequenceGroup, states WAITING/RUNNING/PREEMPTED/FINISHED,
+   finish reasons (eos / max_tokens / stop string / abort), SamplingParams.
+2. `engine/sampler.py`: batched greedy/temperature/top-k/top-p/repetition penalty, seeded
+   per-request generators, stop tokens and strings.
+3. `engine/scheduler.py`: FCFS, max_num_seqs and max_num_batched_tokens budgets, admission
+   watermark, preempt-by-recompute of the newest sequence.
+4. `engine/engine.py`: LLMEngine.step() (model runner builds metadata from BlockTables)
+   + AsyncLLMEngine (asyncio loop, per-request streams, abort).
+5. Tests with a mock model (CPU) + tiny real model (CPU): batched == single-request.
+- **User action whenever convenient:** run `scripts/kaggle_gpu_check.sh` on Kaggle (see
+  docs/KAGGLE.md) and share the log. That validates M1 fp16 and M2 kernels.
 
 ## Known issues / decisions pending
 - 1.5B target + 0.5B draft must be confirmed to fit on T4 16 GB with a useful KV cache.

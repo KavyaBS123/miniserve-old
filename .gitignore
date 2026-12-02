@@ -11,3 +11,4 @@ dist/
 *.qdrep
 bench/results/*.trace.json
 .DS_Store
+dist/
