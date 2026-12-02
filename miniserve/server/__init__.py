@@ -1,0 +1,1 @@
+"""MiniServe server package."""
