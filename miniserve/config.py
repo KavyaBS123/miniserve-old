@@ -61,6 +61,10 @@ class ModelConfig:
         elif isinstance(eos, list):
             eos_ids = tuple(int(e) for e in eos)
 
+        rope_theta, rope_type = _parse_rope(cfg)
+        if rope_type not in ("default", None):
+            raise ValueError(f"RoPE scaling type {rope_type!r} is not supported")
+
         if "attention_bias" in cfg:
             qkv_bias = bool(cfg["attention_bias"])
         else:
@@ -76,7 +80,7 @@ class ModelConfig:
             num_key_value_heads=n_kv,
             head_dim=head_dim,
             rms_norm_eps=float(cfg.get("rms_norm_eps", 1e-6)),
-            rope_theta=float(cfg.get("rope_theta", 10000.0)),
+            rope_theta=rope_theta,
             max_position_embeddings=int(cfg.get("max_position_embeddings", 4096)),
             tie_word_embeddings=bool(cfg.get("tie_word_embeddings", False)),
             qkv_bias=qkv_bias,
@@ -88,6 +92,19 @@ class ModelConfig:
     @classmethod
     def from_file(cls, path: str | Path) -> ModelConfig:
         return cls.from_dict(json.loads(Path(path).read_text()))
+
+
+def _parse_rope(cfg: dict[str, Any]) -> tuple[float, str | None]:
+    """Find rope_theta wherever this transformers version put it.
+
+    Hub checkpoints (e.g. Qwen2.5) have a top-level `rope_theta`; configs written by
+    transformers>=5 nest it under `rope_parameters` (mirrored in `rope_scaling`).
+    Silently defaulting to 10000 here breaks every position > 0, so look everywhere.
+    """
+    nested = cfg.get("rope_parameters") or cfg.get("rope_scaling") or {}
+    theta = cfg.get("rope_theta", nested.get("rope_theta", 10000.0))
+    rope_type = nested.get("rope_type", nested.get("type")) if nested else None
+    return float(theta), rope_type
 
 
 @dataclass

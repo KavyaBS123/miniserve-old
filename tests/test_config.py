@@ -60,3 +60,16 @@ def test_env_info_has_required_keys():
     info = env_info()
     for key in ("python", "torch", "cuda_available", "git_hash"):
         assert key in info
+
+
+def test_rope_theta_nested_transformers5_style():
+    d = dict(QWEN2_LIKE)
+    d.pop("rope_theta")
+    d["rope_parameters"] = {"rope_theta": 1e6, "rope_type": "default"}
+    assert ModelConfig.from_dict(d).rope_theta == 1e6
+
+
+def test_unsupported_rope_scaling_rejected():
+    d = dict(QWEN2_LIKE, rope_scaling={"rope_type": "yarn", "factor": 4.0})
+    with pytest.raises(ValueError, match="yarn"):
+        ModelConfig.from_dict(d)
