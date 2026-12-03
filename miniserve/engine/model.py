@@ -190,22 +190,3 @@ class TransformerLM(nn.Module):
         model.eval()
         model.init_rope()
         return model
-
-
-
-
-
-
-class RMSNorm(nn.Module):
-    def forward(self, x):
-        return self.w * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
-
-class SwiGLU(nn.Module):
-    def forward(self, x):
-        return self.down(F.silu(self.gate(x)) * self.up(x))
-
-class DecoderLayer(nn.Module):
-    def forward(self, x):
-        x = x + self.attn(self.norm1(x))
-        x = x + self.mlp(self.norm2(x))
-        return x
