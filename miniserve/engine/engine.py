@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import torch
+from torch.profiler import record_function
 
 from miniserve.config import EngineConfig
 from miniserve.engine.attention import build_attention_metadata
@@ -176,7 +177,8 @@ class LLMEngine:
     # ------------------------------------------------------------------ step
 
     def step(self) -> list[RequestOutput]:
-        sched = self.scheduler.schedule()
+        with record_function("miniserve.schedule"):
+            sched = self.scheduler.schedule()
         if sched.is_empty:
             return []
         self.num_steps += 1
@@ -186,12 +188,13 @@ class LLMEngine:
             return self._spec_step(seqs)
 
         logits = self._run_model(sched)
-        tokens = self.sampler(
-            logits,
-            [s.all_token_ids for s in seqs],
-            [s.params for s in seqs],
-            [s.generator for s in seqs],
-        ).tolist()
+        with record_function("miniserve.sample"):
+            tokens = self.sampler(
+                logits,
+                [s.all_token_ids for s in seqs],
+                [s.params for s in seqs],
+                [s.generator for s in seqs],
+            ).tolist()
         if self.spec is not None:  # prefill: cache the same prompt tokens in the draft model
             self.spec.prefill(seqs)
 
@@ -204,6 +207,7 @@ class LLMEngine:
             outputs.append(self._process_tokens(seq, [tok]))
         return outputs
 
+    @record_function("miniserve.spec_step")
     def _spec_step(self, seqs: list[Sequence]) -> list[RequestOutput]:
         assert self.spec is not None
         draft_tokens, q = self.spec.propose(seqs)
@@ -214,6 +218,7 @@ class LLMEngine:
         self.spec_accepted = self.spec.num_accepted
         return outputs
 
+    @record_function("miniserve.model_step")
     def _run_model(self, sched: SchedulerOutput) -> torch.Tensor:
         dev = self.model.device
         ids: list[int] = []

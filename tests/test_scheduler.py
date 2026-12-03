@@ -156,3 +156,27 @@ def test_stress_no_starvation_no_leaks(seed):
     assert all(len(q.output_token_ids) == q.params.max_tokens for q in all_seqs)
     assert s.allocator.num_free == s.allocator.num_blocks
     assert s.num_preemptions > 0  # the cache really was under pressure
+
+
+def test_static_batching_waits_for_drain():
+    s = _sched(max_num_seqs=2, static_batching=True)
+    a, b, c = _seq(0, 3, max_tokens=1), _seq(1, 3, max_tokens=4), _seq(2, 3, max_tokens=1)
+    for q in (a, b, c):
+        s.add(q)
+    _fake_step(s)  # a, b prefill; a finishes immediately
+    assert a.is_finished
+    while not b.is_finished:
+        out = _fake_step(s)
+        assert c not in out.seqs  # c cannot join until b is done
+    assert _fake_step(s).seqs == [c]
+
+
+def test_reserve_full_context_limits_concurrency():
+    s = _sched(num_blocks=40, max_num_seqs=8, max_model_len=64, reserve_full_context=True)
+    for i in range(4):
+        s.add(_seq(i, 4, max_tokens=60))
+    out = s.schedule()  # each reserves 64/4 = 16 blocks -> only 2 fit in 40
+    assert len(out.seqs) == 2 and s.allocator.num_used == 32
+    for _ in range(59):  # never needs new blocks while decoding
+        _fake_step(s)
+    assert s.num_preemptions == 0

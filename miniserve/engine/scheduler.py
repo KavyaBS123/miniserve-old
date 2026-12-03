@@ -97,12 +97,15 @@ class Scheduler:
 
     def _admit(self) -> list[Sequence]:
         admitted: list[Sequence] = []
+        if self.cfg.static_batching and self.running:
+            return admitted  # static batching: wait for the whole batch to finish
         num_tokens = 0
         free = self.allocator.num_free
         while self.waiting:
             seq = self.waiting[0]
             n = len(seq)  # recompute everything (fresh or preempted)
-            need = (n + self.block_size - 1) // self.block_size
+            reserve = self.cfg.max_model_len if self.cfg.reserve_full_context else n
+            need = (reserve + self.block_size - 1) // self.block_size
             if len(self.running) >= self.cfg.max_num_seqs:  # includes those admitted above
                 break
             if num_tokens + n > self.cfg.max_num_batched_tokens:
@@ -112,6 +115,8 @@ class Scheduler:
             self.waiting.popleft()
             table = BlockTable(self.allocator, self.block_size)
             table.append_tokens(n)
+            if self.cfg.reserve_full_context:
+                table.reserve(self.cfg.max_model_len + self.cfg.num_lookahead_slots)
             seq.block_table = table
             seq.num_computed = 0
             seq.status = SequenceStatus.RUNNING

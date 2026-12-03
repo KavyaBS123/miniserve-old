@@ -28,7 +28,7 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
 | M3 | Sampler, scheduler (continuous batching, preemption), sync + async engine | ✅ done (CPU) |
 | M4 | OpenAI-compatible FastAPI server (SSE streaming, /metrics), Docker | ✅ done (Docker untested) |
 | M5 | Speculative decoding (draft cache, multi-query verify, rejection sampling, rollback) | ✅ done (CPU) |
-| M6 | Benchmarks vs vLLM + ablations + profile (GPU required) | ⏭ next |
+| M6 | Benchmarks vs vLLM + ablations + profile (GPU required) | 🟡 harness done; ⏳ needs Kaggle run |
 | M7 | README, design.md, RESULTS.md, RESUME.md | ☐ |
 
 ## Done
@@ -135,18 +135,35 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
   1st/2nd emitted tokens (k=1,3); acceptance == sum(min(p, q)) within 0.01.
 - **NOT yet run:** 4 new GPU tests (Triton multi-query verify; spec on CUDA fp16).
 
+### M6 (part 1) — benchmark harness (numbers still pending a GPU run)
+- `bench/workloads.py` (fixed, ShareGPT with documented synthetic fallback, chat prompts),
+  `bench/client.py` (shared async OpenAI streaming client; closed loop + Poisson; TTFT/TPOT/
+  ITL/E2E percentiles), `bench/servers.py` (server subprocess, nvidia-smi peak memory and
+  /metrics KV-usage polling), `bench/vllm_runner.py` + `bench/requirements-vllm.txt`
+  (vllm==0.9.2 for T4 V0 fallback), `bench/run_bench.py` (warmup, 3 runs, mean ± std,
+  raw JSON + summary.csv, per-level spec acceptance/preemption deltas), `bench/plot.py`,
+  `bench/report.py` (RESULTS.md tables from CSV), `bench/profile_engine.py` (torch profiler,
+  engine-phase breakdown), `scripts/kaggle_bench.sh` (everything, QUICK=1 smoke mode).
+- Engine: ablation flags `--static-batching`, `--reserve-full-context` (BlockTable.reserve),
+  `--attn-backend reference`; profiler labels; spec counters in /metrics.
+- **Evidence (2026-12-03, Mac CPU):** full pipeline run end to end through the real server CLI
+  on a tiny random-weight checkpoint (real Qwen tokenizer) with spec decoding on: 3
+  workloads x concurrency {1,4} + Poisson, 2 runs, 0 failures; JSON/CSV/plots/report
+  generated. These tiny-model numbers are plumbing checks only and are NOT results
+  (not committed). `pytest -m "not slow"`: 78 passed, 50 skipped.
+
 ## In progress
 - —
 
-## Next (M6) — needs Kaggle T4
-1. `bench/workloads.py` (fixed 128/128; ShareGPT-style variable lengths, or a documented
-   synthetic distribution if the dataset can't be reached), `bench/run_bench.py` (one
-   async OpenAI client for both servers; closed-loop concurrency 1/4/16/64 + Poisson
-   open loop; TTFT/TPOT/ITL/E2E p50/p95/p99, tok/s, req/s; warmup; 3 runs mean ± std),
-   `bench/vllm_runner.py` (pinned vLLM, same model/dtype/max_model_len, prefix caching off).
-2. Ablations: paged vs contiguous (reference backend), static vs continuous batching,
-   spec off vs k in {2,4,6} across batch sizes. `bench/plot.py`; torch profiler trace.
-3. One Kaggle script that runs everything and writes bench/results/.
+## Next
+1. **User:** run on Kaggle: `scripts/kaggle_gpu_check.sh`, then `QUICK=1 scripts/kaggle_bench.sh`,
+   then the full `scripts/kaggle_bench.sh` (docs/KAGGLE.md). Bring back bench/results/ +
+   docs/figures/ + docs/RESULTS.md (or paste failures).
+2. Then: fix anything the GPU run exposes, write the RESULTS.md analysis (where time goes
+   from the profile, why vLLM is faster, fraction of vLLM throughput, crossover batch
+   size for spec decoding), and finish M7 (README results table, RESUME.md).
+3. M7 parts that don't need numbers can start now: README architecture diagram, limitations,
+   RESUME.md skeleton with clearly marked placeholders.
 
 ## Known issues / decisions pending
 - 1.5B target + 0.5B draft must be confirmed to fit on T4 16 GB with a useful KV cache.

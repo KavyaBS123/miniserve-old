@@ -126,6 +126,12 @@ class SchedulerConfig:
     # Extra cache slots reserved per running sequence on decode steps
     # (speculative decoding sets this to k).
     num_lookahead_slots: int = 0
+    # Ablation switches (benchmarks only):
+    # static_batching: admit new requests only when the running batch has fully drained.
+    static_batching: bool = False
+    # reserve_full_context: reserve max_model_len slots per request at admission,
+    # emulating a contiguous (non-paged) KV cache's memory behavior.
+    reserve_full_context: bool = False
 
 
 @dataclass

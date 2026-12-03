@@ -129,6 +129,15 @@ class BlockTable:
         self.num_tokens += n_new
         return copies
 
+    def reserve(self, num_tokens: int) -> None:
+        """Pre-allocate blocks for up to num_tokens without changing num_tokens.
+
+        Used only by the contiguous-cache ablation (reserve max_model_len up front).
+        """
+        extra = self._blocks_for(num_tokens) - len(self.blocks)
+        if extra > 0:
+            self.blocks.extend(self.allocator.allocate(extra))
+
     def fork(self) -> BlockTable:
         """Share all blocks with a new table (copy-on-write on the next divergent append)."""
         child = BlockTable(self.allocator, self.block_size)

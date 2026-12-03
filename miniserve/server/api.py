@@ -273,6 +273,8 @@ def create_app(engine: AsyncLLMEngine, model_name: str) -> FastAPI:
             ("total_generated_tokens", "Total output tokens generated"),
             ("total_prompt_tokens", "Total prompt tokens prefilled"),
             ("generation_tokens_per_s", "Output tokens/s over the last 10s"),
+            ("spec_proposed_tokens", "Speculative decoding: draft tokens proposed"),
+            ("spec_accepted_tokens", "Speculative decoding: draft tokens accepted"),
             ("spec_acceptance_rate", "Speculative decoding: accepted / proposed draft tokens"),
         ]:
             val = st.get(key)
@@ -304,6 +306,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--draft-model", default=None, help="enable speculative decoding")
     p.add_argument("--num-speculative-tokens", type=int, default=4)
     p.add_argument("--seed", type=int, default=0)
+    # Ablation switches (see bench/)
+    p.add_argument(
+        "--static-batching", action="store_true", help="ablation: no continuous batching"
+    )
+    p.add_argument(
+        "--reserve-full-context", action="store_true", help="ablation: contiguous-style reservation"
+    )
+    p.add_argument(
+        "--attn-backend",
+        choices=["auto", "reference"],
+        default="auto",
+        help="ablation: 'reference' forces the PyTorch gather attention instead of Triton",
+    )
     return p
 
 
@@ -328,6 +343,8 @@ def engine_config_from_args(args: argparse.Namespace):  # -> EngineConfig
             max_num_seqs=args.max_num_seqs,
             max_num_batched_tokens=args.max_num_batched_tokens,
             max_model_len=args.max_model_len,
+            static_batching=args.static_batching,
+            reserve_full_context=args.reserve_full_context,
         ),
         spec=SpecDecodeConfig(
             draft_model=args.draft_model, num_speculative_tokens=args.num_speculative_tokens
@@ -336,11 +353,14 @@ def engine_config_from_args(args: argparse.Namespace):  # -> EngineConfig
 
 
 def main(argv: list[str] | None = None) -> None:
+    import os
+
     import uvicorn
 
     from miniserve.engine.engine import LLMEngine
 
     args = build_parser().parse_args(argv)
+    os.environ["MINISERVE_ATTN_BACKEND"] = args.attn_backend
     cfg = engine_config_from_args(args)
     engine = AsyncLLMEngine(LLMEngine.from_config(cfg))
     app = create_app(engine, args.served_model_name or args.model)

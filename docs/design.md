@@ -257,3 +257,28 @@ bytes per block.
 sequentially (no overlap); spec runs only on decode steps. With large batches the
 target forward stops being memory-bound, so verifying k+1 tokens costs nearly k+1 times
 as much compute, and the speedup disappears. M6 measures where that crossover is.
+
+## Benchmark methodology
+
+- **Same work for both servers:** prompts are sent as token-id lists (identical tokens), with
+  `temperature=0` and `ignore_eos=True`, so every request generates exactly `max_tokens`
+  on both servers. Same model, fp16, `max_model_len=2048`, `max_num_seqs=64`,
+  `gpu_memory_utilization=0.85`; vLLM prefix caching off (MiniServe has none).
+- **One client:** `bench/client.py` streams over the OpenAI API for both. TTFT = first
+  chunk; TPOT = (E2E - TTFT) / (tokens - 1) using the server-reported token count
+  (correct even when a chunk carries several spec-decoded tokens); ITL = gap between chunks.
+- **Load:** closed loop at concurrency 1/4/16/64 (N = max(16, 4 x C) requests) plus
+  open-loop Poisson arrivals. Warmup requests are discarded, then 3 runs, reported as mean ± std.
+- **Workloads:** fixed 128/128 random-token prompts; ShareGPT (vLLM-style filtering), or a
+  documented lognormal fallback if it can't be downloaded; natural chat prompts for
+  speculative decoding, since random-token prompts produce unnatural text and would
+  understate draft acceptance.
+- **Ablations** are server flags, so they go through the same harness:
+  `--attn-backend reference` (PyTorch gather attention instead of the Triton paged
+  kernel), `--reserve-full-context` (contiguous-cache memory behavior: every request
+  reserves max_model_len), `--static-batching` (no joining mid-batch), and
+  `--draft-model ... --num-speculative-tokens k`. vLLM also runs with
+  `--enforce-eager` to isolate the effect of CUDA graphs.
+- **Provenance:** every result file records GPU, driver/CUDA, torch, triton, transformers,
+  vLLM versions, git hash and a `git_dirty` flag. `docs/RESULTS.md` tables are generated
+  from `summary.csv` by `bench/report.py`, never typed by hand.
