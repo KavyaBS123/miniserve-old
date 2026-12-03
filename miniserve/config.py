@@ -123,6 +123,9 @@ class SchedulerConfig:
     # Fraction of total blocks kept free when admitting new requests, to avoid
     # admitting a request only to preempt it on the next decode step.
     watermark: float = 0.01
+    # Extra cache slots reserved per running sequence on decode steps
+    # (speculative decoding sets this to k).
+    num_lookahead_slots: int = 0
 
 
 @dataclass

@@ -27,8 +27,8 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
 | M2 | Paged KV cache: BlockAllocator, BlockTable (CoW fork), Triton decode kernel + reference | ✅ CPU parts done; ⏳ GPU kernel tests not yet run |
 | M3 | Sampler, scheduler (continuous batching, preemption), sync + async engine | ✅ done (CPU) |
 | M4 | OpenAI-compatible FastAPI server (SSE streaming, /metrics), Docker | ✅ done (Docker untested) |
-| M5 | Speculative decoding (draft cache, multi-query verify, rejection sampling, rollback) | ⏭ next |
-| M6 | Benchmarks vs vLLM + ablations + profile (GPU required) | ☐ |
+| M5 | Speculative decoding (draft cache, multi-query verify, rejection sampling, rollback) | ✅ done (CPU) |
+| M6 | Benchmarks vs vLLM + ablations + profile (GPU required) | ⏭ next |
 | M7 | README, design.md, RESULTS.md, RESUME.md | ☐ |
 
 ## Done
@@ -117,21 +117,36 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
   streaming and /metrics worked.
 - Dockerfile not built (no Docker or GPU here; Kaggle can't run Docker). Marked untested.
 
+### M5 — speculative decoding
+- `engine/spec_decode.py`: `SpecDecoder` (draft model, own allocator and paged cache,
+  prefill mirroring, k-step proposal with per-request sampling params), one-pass
+  k+1 target verify, `rejection_sample` (vectorized: min(1, p/q), residual, bonus via
+  q_{k+1}=0), ragged rollback via `BlockTable.truncate` on both caches.
+- Scheduler `num_lookahead_slots` (=k); `_release` frees draft tables too; preemption
+  resets draft state. Engine: multi-token `_process_tokens` (max_tokens/stop/eos cut
+  inside an accepted run), spec stats in /metrics (acceptance rate, tokens per step).
+- Multi-query attention on GPU: `AttentionMetadata.per_token_view()` runs verify and
+  draft catch-up through the existing Triton decode kernel, one row per query token.
+- `bench/spec_check.py`: real-checkpoint greedy identity + acceptance per k -> JSON.
+- **Evidence (2026-12-03, Mac CPU):** `pytest -m "not slow"`: 76 passed, 50 skipped.
+  Greedy spec == plain greedy for k in {1,2,4,6} x {identical, perturbed (acceptance
+  0.78/0.70/0.59/0.52), unrelated} drafts; with preemption + mixed sampling params; no
+  leaks in either allocator; max_tokens exact when a step overshoots; chi-square on
+  1st/2nd emitted tokens (k=1,3); acceptance == sum(min(p, q)) within 0.01.
+- **NOT yet run:** 4 new GPU tests (Triton multi-query verify; spec on CUDA fp16).
+
 ## In progress
 - —
 
-## Next (M5)
-1. `engine/spec_decode.py`: draft model with its own allocator and paged cache (same block
-   size); per step: draft proposes k tokens autoregressively (k decode steps on the draft),
-   the target verifies k+1 positions in ONE forward (general multi-query paged path),
-   rejection sampling (min(1, p/q), residual max(0, p-q), bonus token), greedy = argmax match.
-2. Rollback: `BlockTable.truncate` in both caches for ragged acceptance; scheduler reserves
-   k+1 slots per sequence during spec steps.
-3. Tests: greedy spec == plain greedy (tiny models, CPU); chi-square that the spec
-   sampling output distribution equals the target distribution on a toy setup;
-   rollback leaves no leaks; acceptance-rate logging.
-4. Optional: a Triton multi-query verify kernel (else documented gather-based fallback).
-- **User action whenever convenient:** run `scripts/kaggle_gpu_check.sh` on Kaggle.
+## Next (M6) — needs Kaggle T4
+1. `bench/workloads.py` (fixed 128/128; ShareGPT-style variable lengths, or a documented
+   synthetic distribution if the dataset can't be reached), `bench/run_bench.py` (one
+   async OpenAI client for both servers; closed-loop concurrency 1/4/16/64 + Poisson
+   open loop; TTFT/TPOT/ITL/E2E p50/p95/p99, tok/s, req/s; warmup; 3 runs mean ± std),
+   `bench/vllm_runner.py` (pinned vLLM, same model/dtype/max_model_len, prefix caching off).
+2. Ablations: paged vs contiguous (reference backend), static vs continuous batching,
+   spec off vs k in {2,4,6} across batch sizes. `bench/plot.py`; torch profiler trace.
+3. One Kaggle script that runs everything and writes bench/results/.
 
 ## Known issues / decisions pending
 - 1.5B target + 0.5B draft must be confirmed to fit on T4 16 GB with a useful KV cache.

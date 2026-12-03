@@ -39,6 +39,17 @@ def git_hash() -> str:
         return f.read_text().strip() if f.exists() else "unknown"
 
 
+def git_dirty() -> bool | None:
+    """True if the working tree has uncommitted changes (results may not match git_hash)."""
+    try:
+        out = subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=no"], stderr=subprocess.DEVNULL
+        )
+        return bool(out.strip())
+    except Exception:
+        return None
+
+
 def env_info() -> dict[str, Any]:
     """Hardware + library versions, attached to every benchmark result file."""
     info: dict[str, Any] = {
@@ -47,6 +58,7 @@ def env_info() -> dict[str, Any]:
         "torch": torch.__version__,
         "cuda_available": has_cuda(),
         "git_hash": git_hash(),
+        "git_dirty": git_dirty(),
     }
     if has_cuda():
         info["gpu"] = torch.cuda.get_device_name(0)

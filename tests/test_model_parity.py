@@ -162,3 +162,21 @@ def test_real_checkpoint_parity():
     )
     assert worst < atol
     assert not mismatches
+
+
+def test_per_token_view_equals_multi_query_reference():
+    """The expansion the Triton path uses for multi-query batches is exact (checked on CPU
+    with the reference kernel in single-query mode)."""
+    from miniserve.kernels.reference import paged_attention_reference
+
+    torch.manual_seed(0)
+    bs, hq, hkv, d = 4, 8, 2, 16
+    q_lens, ctx = [3, 1, 5], [10, 7, 5]
+    tables, nb = assign_blocks(ctx, bs, seed=5)
+    meta = build_attention_metadata(q_lens, ctx, tables, bs, "cpu")
+    kc, vc = torch.randn(nb, bs, hkv, d), torch.randn(nb, bs, hkv, d)
+    q = torch.randn(sum(q_lens), hq, d)
+    multi = paged_attention_reference(q, kc, vc, meta.block_tables, q_lens, ctx, 0.25)
+    bt, c = meta.per_token_view()
+    single = paged_attention_reference(q, kc, vc, bt, [1] * len(q), c.tolist(), 0.25)
+    torch.testing.assert_close(single, multi)

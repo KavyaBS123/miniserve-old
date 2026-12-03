@@ -87,6 +87,9 @@ class Sequence:
         # num_computed == len(self) - 1 (the newest sampled token is not cached yet).
         self.num_computed = 0
         self.num_preemptions = 0
+        # Speculative decoding: the draft model's own paged cache for this sequence.
+        self.draft_block_table: BlockTable | None = None
+        self.draft_num_computed = 0
         # Detokenized output (maintained by the engine).
         self.output_text = ""
         self.arrival_time = arrival_time if arrival_time is not None else time.monotonic()

@@ -203,4 +203,57 @@ decode, where K/V must be read back from scattered blocks.
 paged vs. reference ablation and a fallback for debugging, with no code changes.
 
 ## Speculative decoding: math and rollback
-_(M5)_
+
+**Setup.** The draft model (Qwen2.5-0.5B) has its own paged cache, allocator and block
+table per sequence, with the same block size and block count as the target. A draft
+table never holds more tokens than its target table, so the draft allocator cannot run
+out first. Prefill steps run the draft over the same prompt tokens. On decode steps the
+scheduler reserves `k` lookahead slots per sequence in the target cache.
+
+**One step** for a sequence of length `n` (target cache holds positions `0..n-2`):
+1. *Propose:* `k` autoregressive draft steps, sampling `d_i ~ q_i` (same temperature,
+   top-k, top-p and penalties as the request).
+2. *Verify:* **one** target forward over `[t_{n-1}, d_1..d_k]` (q_len = k+1) gives
+   `p_1..p_{k+1}`. Repetition penalties are applied per position using the history
+   up to that position.
+3. *Accept:* keep `d_i` while `u_i < p_i(d_i) / q_i(d_i)`, giving an accepted prefix of
+   length `a`. Then draw one more token from `norm(max(0, p_{a+1} - q_{a+1}))`, defining
+   `q_{k+1} = 0` so that with `a = k` this becomes the bonus sample from `p_{k+1}`. The
+   step emits `a + 1` tokens.
+4. *Rollback (ragged):* the target cache is valid below position `n+a`, the draft cache
+   below `min(n+a, n+k-1)`. Both block tables are `truncate`d, which frees whole blocks.
+   When all `k` are accepted the draft is one token behind (it never saw `d_k`), so on
+   its next step it gets q_len = 2. The general multi-query path handles this.
+
+**Why it's exact:** for any token `x`, P(emit x at this position) = `q(x)·min(1, p(x)/q(x))
++ P(reject)·r(x)`, where `r = norm(max(0, p-q))` and `P(reject) = Σ max(0, q-p)`. That
+works
+out to `min(q,p)(x) + max(0, p-q)(x) = p(x)`. The output distribution is the target's,
+whatever the draft. A bad draft only costs speed. Greedy is the one-hot special case:
+accept iff `d_i = argmax p_i`.
+
+**Verified by:**
+- greedy spec output is token-identical to plain greedy for k ∈ {1,2,4,6}, with an
+  identical draft (100% acceptance), a perturbed draft (52-78%, ragged), an unrelated
+  draft (~0%), and under forced preemption;
+- a chi-square test that the 1st and 2nd emitted tokens follow `p_1` and `p_2` on a toy
+  problem (including a token the draft proposes but the target never emits);
+- the acceptance rate equals its theoretical value `Σ min(p, q)`;
+- leak checks on both allocators after rollback.
+
+**Verify attention without a new kernel:** the multi-query batch is recast as one row
+per query token (that token's sequence block table, context = position + 1) and run
+through the decode kernel. **Why:** this needs no new Triton code, and the expansion is
+checked on CPU against the multi-query reference. Cost: the k+1 rows re-read the shared
+prefix, so verify does (k+1)x the K/V reads of a decode step. A tiled multi-query kernel
+that loads each K/V block once for all k+1 queries is a next optimization.
+
+**Why recompute the draft instead of sharing the target's cache?** They are different
+models with different K/V, so they can't share a cache. Separate allocators keep draft
+memory accounting independent. The cache budget is split between them in proportion to
+bytes per block.
+
+**Known limits:** a fixed `k` for every sequence (no adaptive k); draft and target run
+sequentially (no overlap); spec runs only on decode steps. With large batches the
+target forward stops being memory-bound, so verifying k+1 tokens costs nearly k+1 times
+as much compute, and the speedup disappears. M6 measures where that crossover is.

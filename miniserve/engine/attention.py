@@ -46,6 +46,24 @@ class AttentionMetadata:
     def is_decode(self) -> bool:
         return all(q == 1 for q in self.q_lens)
 
+    def per_token_view(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Recast a multi-query batch as T independent single-query rows.
+
+        Query token j of sequence b (absolute position ctx_b - q_b + j) becomes a row with
+        that sequence's block table and a causal context length of position + 1. The
+        decode kernel can then serve spec-decode verification and chunked prefill without
+        a separate multi-query kernel, at the cost of each row re-reading the shared prefix.
+        Returns (block_tables [T, max_blocks], context_lens [T]).
+        """
+        dev = self.block_tables.device
+        seq_idx = torch.repeat_interleave(
+            torch.arange(self.num_seqs, device=dev), torch.tensor(self.q_lens, device=dev)
+        )
+        ctx: list[int] = []
+        for q, c in zip(self.q_lens, self.context_lens, strict=True):
+            ctx.extend(range(c - q + 1, c + 1))
+        return self.block_tables[seq_idx], torch.tensor(ctx, dtype=torch.int32, device=dev)
+
     def last_token_indices(self) -> torch.Tensor:
         """Index (into the flattened batch) of each sequence's last new token."""
         idx = torch.tensor(self.q_lens, device=self.slot_mapping.device).cumsum(0) - 1
@@ -113,10 +131,12 @@ def attention(
     write_kv(k, v, kv_cache, meta)
     if meta.is_prefill:
         return prefill_attention_sdpa(q, k, v, meta.q_lens, scale)
-    if meta.is_decode and use_triton(q):
-        return paged_attention.paged_attention_decode(
-            q, kv_cache[0], kv_cache[1], meta.block_tables, meta.context_lens_t, scale
-        )
+    if use_triton(q):
+        if meta.is_decode:
+            bt, ctx = meta.block_tables, meta.context_lens_t
+        else:  # multi-query (spec verify, draft catch-up): one kernel row per query token
+            bt, ctx = meta.per_token_view()
+        return paged_attention.paged_attention_decode(q, kv_cache[0], kv_cache[1], bt, ctx, scale)
     return paged_attention_reference(
         q, kv_cache[0], kv_cache[1], meta.block_tables, meta.q_lens, meta.context_lens, scale
     )

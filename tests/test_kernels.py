@@ -121,3 +121,52 @@ def test_profile_num_blocks_positive():
     model.init_rope()
     n = profile_num_blocks(model, 16, 0.5, 1024)
     assert n > 0
+
+
+@pytest.mark.parametrize("hq,hkv,d", HEAD_CONFIGS[:3])
+def test_multi_query_per_token_view_matches_reference(hq, hkv, d):
+    """Spec-verify shape: k+1 query tokens per sequence through the Triton decode kernel."""
+    from miniserve.engine.attention import build_attention_metadata
+    from miniserve.kernels.paged_attention import paged_attention_decode
+
+    bs, k = 16, 4
+    ctx = [k + 1, 17, 40, 300]
+    tables, nb = assign_blocks(ctx, bs, seed=1)
+    meta = build_attention_metadata([k + 1] * len(ctx), ctx, tables, bs, "cuda")
+    kc = torch.randn(nb, bs, hkv, d, device="cuda", dtype=torch.float16)
+    vc = torch.randn_like(kc)
+    q = torch.randn((k + 1) * len(ctx), hq, d, device="cuda", dtype=torch.float16)
+    bt, c = meta.per_token_view()
+    got = paged_attention_decode(q, kc, vc, bt, c, d**-0.5)
+    ref = paged_attention_reference(q, kc, vc, meta.block_tables, meta.q_lens, ctx, d**-0.5)
+    torch.testing.assert_close(got, ref, atol=2e-3, rtol=2e-3)
+
+
+def test_spec_decode_greedy_on_cuda_matches_plain(monkeypatch):
+    from miniserve.config import CacheConfig, EngineConfig, SchedulerConfig, SpecDecodeConfig
+    from miniserve.engine.engine import LLMEngine
+    from miniserve.engine.sequence import SamplingParams
+    from tests.helpers import CharTokenizer, tiny_model
+    from tests.test_engine import _prompts
+
+    def eng(draft):
+        cfg = EngineConfig(
+            device="cuda",
+            dtype="float16",
+            cache=CacheConfig(block_size=16, num_blocks=256),
+            scheduler=SchedulerConfig(max_num_batched_tokens=512, max_model_len=128),
+            spec=SpecDecodeConfig(num_speculative_tokens=4),
+        )
+        return LLMEngine(target, CharTokenizer(), cfg, draft_model=draft)
+
+    target = tiny_model(seed=0).to("cuda", torch.float16)
+    target.init_rope()
+    draft = tiny_model(seed=0).to("cuda", torch.float16)
+    draft.init_rope()
+    params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True)
+    prompts = _prompts(8, seed=4)
+    plain = eng(None).generate(prompts, params)
+    spec_engine = eng(draft)
+    spec = spec_engine.generate(prompts, params)
+    assert [o.output_token_ids for o in spec] == [o.output_token_ids for o in plain]
+    assert spec_engine.stats()["spec_acceptance_rate"] == 1.0

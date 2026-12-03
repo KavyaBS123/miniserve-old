@@ -9,6 +9,7 @@ One `LLMEngine.step()`:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import itertools
 import random
 import time
@@ -26,6 +27,7 @@ from miniserve.engine.attention import build_attention_metadata
 from miniserve.engine.kv_cache import (
     BlockAllocator,
     allocate_kv_cache,
+    bytes_per_block,
     copy_blocks,
     profile_num_blocks,
 )
@@ -33,6 +35,7 @@ from miniserve.engine.model import TransformerLM
 from miniserve.engine.sampler import Sampler
 from miniserve.engine.scheduler import Scheduler, SchedulerOutput
 from miniserve.engine.sequence import FinishReason, SamplingParams, Sequence
+from miniserve.engine.spec_decode import SpecDecoder
 
 
 class TokenizerLike(Protocol):
@@ -63,9 +66,20 @@ class LLMEngine:
         tokenizer: TokenizerLike,
         cfg: EngineConfig,
         num_blocks: int | None = None,
+        draft_model: TransformerLM | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
+        k = cfg.spec.num_speculative_tokens if draft_model is not None else 0
+        if draft_model is not None:
+            if draft_model.cfg.vocab_size != model.cfg.vocab_size:
+                raise ValueError("draft and target models must share a vocabulary")
+            cfg = dataclasses.replace(
+                cfg, scheduler=dataclasses.replace(cfg.scheduler, num_lookahead_slots=k)
+            )
+        for m in (model, draft_model):
+            if m is not None and m.max_model_len < cfg.scheduler.max_model_len + k + 1:
+                raise ValueError("model RoPE table must cover max_model_len + k + 1 positions")
         self.cfg = cfg
         self.block_size = cfg.cache.block_size
         if num_blocks is None:
@@ -81,6 +95,11 @@ class LLMEngine:
                     cfg.cache.gpu_memory_utilization,
                     cfg.scheduler.max_num_batched_tokens,
                 )
+                if draft_model is not None:
+                    # The budget is shared by both caches, block for block.
+                    bt = bytes_per_block(model.cfg, self.block_size, model.dtype)
+                    bd = bytes_per_block(draft_model.cfg, self.block_size, draft_model.dtype)
+                    num_blocks = num_blocks * bt // (bt + bd)
         self.num_blocks = num_blocks
         self.kv_cache = allocate_kv_cache(
             model.cfg, num_blocks, self.block_size, model.dtype, model.device
@@ -88,6 +107,11 @@ class LLMEngine:
         self.allocator = BlockAllocator(num_blocks)
         self.scheduler = Scheduler(cfg.scheduler, self.allocator, self.block_size)
         self.sampler = Sampler()
+        self.spec: SpecDecoder | None = (
+            SpecDecoder(draft_model, k, num_blocks, self.block_size, self.sampler)
+            if draft_model is not None
+            else None
+        )
         self.eos_ids = set(model.cfg.eos_token_ids) | set(tokenizer.eos_token_ids)
         self._seq_ids = itertools.count()
         self._rng = random.Random(cfg.seed)
@@ -106,10 +130,17 @@ class LLMEngine:
         from miniserve.engine.tokenizer import Tokenizer
 
         dtype = getattr(torch, cfg.dtype)
+        # RoPE tables cover the k lookahead positions a spec step may write past max_model_len.
+        rope_len = cfg.scheduler.max_model_len + cfg.spec.num_speculative_tokens + 1
         model = TransformerLM.from_pretrained(
-            cfg.model, dtype=dtype, device=cfg.device, max_model_len=cfg.scheduler.max_model_len
+            cfg.model, dtype=dtype, device=cfg.device, max_model_len=rope_len
         )
-        return cls(model, Tokenizer.from_pretrained(cfg.model), cfg)
+        draft = None
+        if cfg.spec.draft_model:
+            draft = TransformerLM.from_pretrained(
+                cfg.spec.draft_model, dtype=dtype, device=cfg.device, max_model_len=rope_len
+            )
+        return cls(model, Tokenizer.from_pretrained(cfg.model), cfg, draft_model=draft)
 
     # ------------------------------------------------------------------ requests
 
@@ -150,14 +181,19 @@ class LLMEngine:
             return []
         self.num_steps += 1
         copy_blocks(self.kv_cache, sched.blocks_to_copy)
-        logits = self._run_model(sched)
         seqs = sched.seqs
+        if self.spec is not None and not sched.is_prefill:
+            return self._spec_step(seqs)
+
+        logits = self._run_model(sched)
         tokens = self.sampler(
             logits,
             [s.all_token_ids for s in seqs],
             [s.params for s in seqs],
             [s.generator for s in seqs],
         ).tolist()
+        if self.spec is not None:  # prefill: cache the same prompt tokens in the draft model
+            self.spec.prefill(seqs)
 
         self._record_tokens(len(seqs))
         outputs = []
@@ -165,8 +201,17 @@ class LLMEngine:
             if sched.is_prefill:
                 self.total_prompt_tokens += seq.num_uncomputed
             seq.num_computed = len(seq)
-            self.total_generated_tokens += 1
-            outputs.append(self._process_token(seq, tok))
+            outputs.append(self._process_tokens(seq, [tok]))
+        return outputs
+
+    def _spec_step(self, seqs: list[Sequence]) -> list[RequestOutput]:
+        assert self.spec is not None
+        draft_tokens, q = self.spec.propose(seqs)
+        emitted = self.spec.verify_and_accept(self.model, self.kv_cache, seqs, draft_tokens, q)
+        outputs = [self._process_tokens(s, toks) for s, toks in zip(seqs, emitted, strict=True)]
+        self._record_tokens(sum(len(o.new_token_ids) for o in outputs))
+        self.spec_proposed = self.spec.num_proposed
+        self.spec_accepted = self.spec.num_accepted
         return outputs
 
     def _run_model(self, sched: SchedulerOutput) -> torch.Tensor:
@@ -188,32 +233,42 @@ class LLMEngine:
         )
         return self.model.compute_logits(hidden[meta.last_token_indices()])
 
-    def _process_token(self, seq: Sequence, tok: int) -> RequestOutput:
+    def _append_and_check(self, seq: Sequence, tok: int) -> FinishReason | None:
+        """Append one token, update the detokenized text, and return a finish reason if any."""
         seq.append_token(tok)
+        self.total_generated_tokens += 1
         p = seq.params
         prev_text = seq.output_text
-        reason: FinishReason | None = None
-
         stop_ids = set(p.stop_token_ids) | (set() if p.ignore_eos else self.eos_ids)
         if tok in stop_ids:
-            reason = FinishReason.EOS
-        else:
-            text = self.tokenizer.decode(seq.output_token_ids)
-            # Hold back an incomplete multi-byte character until the next token completes it.
-            if not text.endswith("�"):
-                seq.output_text = text
-            if p.stop:
-                tail_from = max(0, len(prev_text) - max(len(s) for s in p.stop))
-                hits = [i for s in p.stop if (i := seq.output_text.find(s, tail_from)) != -1]
-                if hits:
-                    seq.output_text = seq.output_text[: min(hits)]
-                    reason = FinishReason.STOP_STRING
-        if reason is None and (
+            return FinishReason.EOS
+        text = self.tokenizer.decode(seq.output_token_ids)
+        # Hold back an incomplete multi-byte character until the next token completes it.
+        if not text.endswith("\ufffd"):
+            seq.output_text = text
+        if p.stop:
+            tail_from = max(0, len(prev_text) - max(len(s) for s in p.stop))
+            hits = [i for s in p.stop if (i := seq.output_text.find(s, tail_from)) != -1]
+            if hits:
+                seq.output_text = seq.output_text[: min(hits)]
+                return FinishReason.STOP_STRING
+        if (
             len(seq.output_token_ids) >= p.max_tokens
             or len(seq) >= self.cfg.scheduler.max_model_len
         ):
-            reason = FinishReason.MAX_TOKENS
+            return FinishReason.MAX_TOKENS
+        return None
 
+    def _process_tokens(self, seq: Sequence, toks: list[int]) -> RequestOutput:
+        """Append 1 (plain decode) or up to k+1 (spec decode) tokens, stopping at a finish."""
+        prev_text = seq.output_text
+        reason: FinishReason | None = None
+        appended: list[int] = []
+        for tok in toks:
+            appended.append(tok)
+            reason = self._append_and_check(seq, tok)
+            if reason is not None:
+                break
         if reason is not None:
             self.scheduler.finish(seq, reason)
             self.requests.pop(seq.request_id, None)
@@ -222,7 +277,7 @@ class LLMEngine:
         )
         return RequestOutput(
             request_id=seq.request_id,
-            new_token_ids=[tok],
+            new_token_ids=appended,
             new_text=new_text,
             output_text=seq.output_text,
             output_token_ids=list(seq.output_token_ids),
@@ -281,6 +336,9 @@ class LLMEngine:
             "spec_accepted_tokens": self.spec_accepted,
             "spec_acceptance_rate": (
                 self.spec_accepted / self.spec_proposed if self.spec_proposed else None
+            ),
+            "spec_mean_tokens_per_step": (
+                self.spec.stats()["mean_tokens_per_seq_step"] if self.spec else None
             ),
         }
 

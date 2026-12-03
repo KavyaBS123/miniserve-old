@@ -8,7 +8,7 @@ Policy (FCFS, separate prefill and decode steps):
      max_num_seqs, max_num_batched_tokens, and free blocks minus a watermark.
      If any were admitted, this step is a prefill step for exactly those.
   2. Otherwise run one decode step for every running sequence. Each one needs a
-     slot for its next token; if the cache is full, preempt the most recently
+     slot for its next token (plus `num_lookahead_slots` for speculative decoding); if the cache is full, preempt the most recently
      admitted sequence (free its blocks, put it at the *front* of the waiting
      queue to be recomputed) until the rest fit.
 
@@ -49,7 +49,7 @@ class Scheduler:
                 "max_num_batched_tokens must be >= max_model_len "
                 "(no chunked prefill, so a full-length prompt must fit in one step)"
             )
-        if allocator.num_blocks * block_size < cfg.max_model_len:
+        if allocator.num_blocks * block_size < cfg.max_model_len + cfg.num_lookahead_slots:
             raise ValueError(
                 f"KV cache holds {allocator.num_blocks * block_size} tokens, less than "
                 f"max_model_len={cfg.max_model_len}"
@@ -128,7 +128,7 @@ class Scheduler:
         while i < len(self.running):
             seq = self.running[i]
             assert seq.block_table is not None
-            n_new = len(seq) - seq.block_table.num_tokens
+            n_new = len(seq) + self.cfg.num_lookahead_slots - seq.block_table.num_tokens
             while not seq.block_table.can_append(n_new):
                 victim = self.running.pop()  # most recently admitted
                 self._preempt(victim)
@@ -151,6 +151,7 @@ class Scheduler:
         self._release(seq)
         seq.status = SequenceStatus.PREEMPTED
         seq.num_computed = 0
+        seq.draft_num_computed = 0
         seq.num_preemptions += 1
         self.num_preemptions += 1
         self.waiting.appendleft(seq)
@@ -159,3 +160,6 @@ class Scheduler:
         if seq.block_table is not None:
             seq.block_table.free()
             seq.block_table = None
+        if seq.draft_block_table is not None:
+            seq.draft_block_table.free()
+            seq.draft_block_table = None
