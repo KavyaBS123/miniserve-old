@@ -26,8 +26,8 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
 | M1 | Model (RMSNorm/RoPE/GQA/SwiGLU, safetensors loader) + HF parity tests | ✅ done (CPU fp32; fp16 GPU pending) |
 | M2 | Paged KV cache: BlockAllocator, BlockTable (CoW fork), Triton decode kernel + reference | ✅ CPU parts done; ⏳ GPU kernel tests not yet run |
 | M3 | Sampler, scheduler (continuous batching, preemption), sync + async engine | ✅ done (CPU) |
-| M4 | OpenAI-compatible FastAPI server (SSE streaming, /metrics), Docker | ⏭ next |
-| M5 | Speculative decoding (draft cache, multi-query verify, rejection sampling, rollback) | ☐ |
+| M4 | OpenAI-compatible FastAPI server (SSE streaming, /metrics), Docker | ✅ done (Docker untested) |
+| M5 | Speculative decoding (draft cache, multi-query verify, rejection sampling, rollback) | ⏭ next |
 | M6 | Benchmarks vs vLLM + ablations + profile (GPU required) | ☐ |
 | M7 | README, design.md, RESULTS.md, RESUME.md | ☐ |
 
@@ -102,16 +102,36 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
   Manual run: Qwen2.5-0.5B-Instruct via LLMEngine + chat template, 2 prompts, greedy,
   tokens identical to HF and EOS stop (script not kept; the parity test covers the same).
 
+### M4 — server
+- `server/api.py`: /v1/completions, /v1/chat/completions (SSE + non-stream, usage, chat
+  template), /v1/models, /health, /metrics (Prometheus text: queue depth, running, KV
+  blocks/utilization, preemptions, tokens/s over 10 s, spec acceptance rate once M5 lands).
+  Extensions: top_k, repetition_penalty, ignore_eos. CLI: `python -m miniserve.server.api`.
+- Engine: sliding-window tokens/s, spec counters; CPU default cache size (4 x max_model_len).
+- **Evidence (2026-12-03, Mac CPU):** `pytest -m "not slow"`: 58 passed, 46 skipped.
+  Server tests: SSE format, streamed text == non-stream == engine output, chat role/deltas,
+  seeded reproducibility, 400/422 errors, 8 concurrent requests, and a **real uvicorn
+  server** where the client hangs up after 3 events: the request is aborted and all
+  blocks are freed. Manual smoke test: `python -m miniserve.server.api --model
+  Qwen/Qwen2.5-0.5B-Instruct` on CPU answered a chat request correctly, and
+  streaming and /metrics worked.
+- Dockerfile not built (no Docker or GPU here; Kaggle can't run Docker). Marked untested.
+
 ## In progress
 - —
 
-## Next (M4)
-1. `server/api.py`: FastAPI app, POST /v1/completions and /v1/chat/completions (stream via
-   SSE + non-stream), GET /v1/models, /health, /metrics; CLI `python -m miniserve.server.api`.
-2. Tests with the tiny model + httpx (CPU): stream/non-stream shapes, disconnect aborts.
-3. Quickstart in README; Dockerfile already present (GPU-only, untested on Kaggle).
-- **User action whenever convenient:** run `scripts/kaggle_gpu_check.sh` on Kaggle (see
-  docs/KAGGLE.md) and share the log. That validates M1 fp16 and M2 kernels.
+## Next (M5)
+1. `engine/spec_decode.py`: draft model with its own allocator and paged cache (same block
+   size); per step: draft proposes k tokens autoregressively (k decode steps on the draft),
+   the target verifies k+1 positions in ONE forward (general multi-query paged path),
+   rejection sampling (min(1, p/q), residual max(0, p-q), bonus token), greedy = argmax match.
+2. Rollback: `BlockTable.truncate` in both caches for ragged acceptance; scheduler reserves
+   k+1 slots per sequence during spec steps.
+3. Tests: greedy spec == plain greedy (tiny models, CPU); chi-square that the spec
+   sampling output distribution equals the target distribution on a toy setup;
+   rollback leaves no leaks; acceptance-rate logging.
+4. Optional: a Triton multi-query verify kernel (else documented gather-based fallback).
+- **User action whenever convenient:** run `scripts/kaggle_gpu_check.sh` on Kaggle.
 
 ## Known issues / decisions pending
 - 1.5B target + 0.5B draft must be confirmed to fit on T4 16 GB with a useful KV cache.

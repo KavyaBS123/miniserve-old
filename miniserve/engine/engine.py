@@ -13,6 +13,7 @@ import itertools
 import random
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator
 from collections.abc import Sequence as Seq
 from dataclasses import dataclass
@@ -71,13 +72,15 @@ class LLMEngine:
             num_blocks = cfg.cache.num_blocks
         if num_blocks is None:
             if model.device.type != "cuda":
-                raise ValueError("set cache.num_blocks when not running on CUDA")
-            num_blocks = profile_num_blocks(
-                model,
-                self.block_size,
-                cfg.cache.gpu_memory_utilization,
-                cfg.scheduler.max_num_batched_tokens,
-            )
+                # No memory profiling off-GPU: room for 4 full-length sequences.
+                num_blocks = -(-4 * cfg.scheduler.max_model_len // self.block_size)
+            else:
+                num_blocks = profile_num_blocks(
+                    model,
+                    self.block_size,
+                    cfg.cache.gpu_memory_utilization,
+                    cfg.scheduler.max_num_batched_tokens,
+                )
         self.num_blocks = num_blocks
         self.kv_cache = allocate_kv_cache(
             model.cfg, num_blocks, self.block_size, model.dtype, model.device
@@ -93,6 +96,10 @@ class LLMEngine:
         self.total_generated_tokens = 0
         self.total_prompt_tokens = 0
         self.num_steps = 0
+        self._token_events: deque[tuple[float, int]] = deque()  # (time, tokens) per step
+        # Speculative decoding counters (filled in by the spec-decode path).
+        self.spec_proposed = 0
+        self.spec_accepted = 0
 
     @classmethod
     def from_config(cls, cfg: EngineConfig) -> LLMEngine:
@@ -152,6 +159,7 @@ class LLMEngine:
             [s.generator for s in seqs],
         ).tolist()
 
+        self._record_tokens(len(seqs))
         outputs = []
         for seq, tok in zip(seqs, tokens, strict=True):
             if sched.is_prefill:
@@ -242,6 +250,21 @@ class LLMEngine:
                     final[out.request_id] = out
         return [final[r] for r in rids]
 
+    def _record_tokens(self, n: int, window: float = 10.0) -> None:
+        now = time.monotonic()
+        self._token_events.append((now, n))
+        while self._token_events and self._token_events[0][0] < now - window:
+            self._token_events.popleft()
+
+    def generation_throughput(self, window: float = 10.0) -> float:
+        """Output tokens/s over the last `window` seconds."""
+        now = time.monotonic()
+        events = [(t, n) for t, n in list(self._token_events) if t >= now - window]
+        if not events:
+            return 0.0
+        span = max(now - events[0][0], 1e-3)
+        return sum(n for _, n in events) / span
+
     def stats(self) -> dict[str, Any]:
         return {
             "num_waiting": len(self.scheduler.waiting),
@@ -253,6 +276,12 @@ class LLMEngine:
             "total_generated_tokens": self.total_generated_tokens,
             "total_prompt_tokens": self.total_prompt_tokens,
             "num_steps": self.num_steps,
+            "generation_tokens_per_s": self.generation_throughput(),
+            "spec_proposed_tokens": self.spec_proposed,
+            "spec_accepted_tokens": self.spec_accepted,
+            "spec_acceptance_rate": (
+                self.spec_accepted / self.spec_proposed if self.spec_proposed else None
+            ),
         }
 
 

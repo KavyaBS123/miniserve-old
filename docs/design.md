@@ -164,6 +164,20 @@ in the newly added tail, and the output is truncated before the match.
 O(n^2) per request, negligible at these lengths and listed among the Python overheads
 in RESULTS.md.
 
+## Server (OpenAI-compatible)
+
+FastAPI app over `AsyncLLMEngine`: `/v1/completions` and `/v1/chat/completions` (SSE
+streaming with one event per generated token, final usage chunk, `[DONE]`), `/v1/models`,
+`/health`, and Prometheus-format `/metrics`. The first output is pulled before the response
+starts, so invalid requests (prompt too long, etc.) return HTTP 400 instead of a stream
+that breaks halfway. vLLM-style extensions `top_k`, `repetition_penalty` and `ignore_eos`
+are accepted. Benchmarks need `ignore_eos` to fix output lengths for both servers.
+**Why:** speaking the OpenAI protocol means one load generator and any standard client
+can drive both MiniServe and vLLM, which is what makes the comparison fair. Closing the
+engine stream in a `finally` when Starlette cancels a disconnected stream aborts the
+request right away, so abandoned requests don't keep holding KV blocks (tested against
+a real uvicorn server).
+
 ## Paged-attention kernel (Triton)
 
 Decode kernel grid = `(num_seqs, num_query_heads)`. Each program loads its query vector,

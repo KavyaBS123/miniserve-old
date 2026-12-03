@@ -114,3 +114,6 @@ class CharTokenizer:
 
     def decode(self, ids) -> str:
         return "".join(chr(32 + i) for i in ids)
+
+    def apply_chat_template(self, messages) -> str:
+        return "".join(f"<{m['role']}>{m['content']}" for m in messages) + "<assistant>"
