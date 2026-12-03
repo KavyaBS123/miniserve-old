@@ -97,7 +97,72 @@ activation memory. The KV cache then gets `total * gpu_memory_utilization - peak
 counters can't see.
 
 ## Scheduler state machine
-_(M3)_
+
+```mermaid
+stateDiagram-v2
+    [*] --> WAITING: add_request
+    WAITING --> RUNNING: admitted (prefill step)
+    RUNNING --> RUNNING: decode step
+    RUNNING --> PREEMPTED: out of blocks, newest first
+    PREEMPTED --> RUNNING: re-admitted, recompute prompt+output
+    RUNNING --> FINISHED: eos / max_tokens / stop string
+    WAITING --> FINISHED: abort
+    RUNNING --> FINISHED: abort
+```
+
+Every `step()` calls `schedule()` once (iteration-level scheduling). Finished sequences free
+their blocks immediately, and waiting requests can join on the very next step.
+- **Admission (FCFS):** admit from the head of the queue while `max_num_seqs`,
+  `max_num_batched_tokens` and `free_blocks - needed >= watermark` all hold. Stop at the
+  first request that doesn't fit (no skipping ahead), so a large request can't be starved
+  by a stream of small ones.
+- **Prefill and decode run as separate steps.** If anything was admitted, the step is a
+  prefill of exactly those sequences; otherwise every running sequence decodes one token.
+- **Preemption by recompute:** if a decoding sequence needs a block and none is free, the
+  *most recently admitted* running sequence is evicted (blocks freed, `num_computed = 0`)
+  and pushed to the *front* of the waiting queue.
+**Why:** prefill-first keeps time-to-first-token low and is simple to reason about.
+Chunked prefill mixed with decode is the known improvement for decode latency. Evicting
+the newest sequence throws away the least work. Recompute instead of swapping to CPU
+avoids a host-memory pool and PCIe copies; for short contexts, re-prefilling is cheap
+because prefill is compute-bound and batched. Requeueing at the front keeps FCFS, so
+preempted requests can't starve. The scheduler also refuses configurations that could
+livelock (`max_num_batched_tokens < max_model_len`, or a cache smaller than one
+full-length sequence).
+
+**Invariant:** after every step, `num_computed == len(seq) - 1`. The newest sampled
+token's K/V is written by the *next* forward pass, so one representation (q_len =
+`len - num_computed`) covers fresh prefill, recompute after preemption, and decode.
+
+## Sampler
+
+Batched over `[B, V]`: repetition penalty (HF semantics), temperature, top-k and top-p via
+one shared descending sort, softmax, then inverse-CDF sampling with **one uniform draw
+per row from that request's own `torch.Generator`**. Greedy rows bypass sampling (argmax).
+**Why:** per-request generators make a seeded request reproducible no matter what else
+is in the batch (tested). Inverse-CDF needs only one random number per row, so the
+per-sequence Python work is a single scalar draw. `Sampler.probs()` returns the exact
+distribution a token is drawn from, which speculative decoding reuses for its
+acceptance test.
+
+## Async engine
+
+`AsyncLLMEngine` runs `LLMEngine.step()` in a worker thread (`asyncio.to_thread`) and
+delivers each `RequestOutput` to a per-request `asyncio.Queue`. New requests and aborts
+are staged in lists and applied by the loop *between* steps.
+**Why:** the engine is never touched by two threads at once, so no locks are needed, and
+the event loop stays responsive (accepting connections, streaming SSE) while the GPU
+runs; PyTorch releases the GIL inside kernels. When a client disconnects, its stream
+generator is closed, which stages an abort, and its blocks are freed before the next step.
+
+## Detokenization and stop strings
+
+After each token, the full output is re-decoded; text ending in an incomplete UTF-8
+character (`\ufffd`) is held back until the next token. Stop strings are searched only
+in the newly added tail, and the output is truncated before the match.
+**Why:** re-decoding is simple and always correct for byte-level BPE. The cost is
+O(n^2) per request, negligible at these lengths and listed among the Python overheads
+in RESULTS.md.
 
 ## Paged-attention kernel (Triton)
 

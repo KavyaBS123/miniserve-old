@@ -25,8 +25,8 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
 | M0 | Skeleton, packaging, CI, test harness, docs scaffolding | ✅ done |
 | M1 | Model (RMSNorm/RoPE/GQA/SwiGLU, safetensors loader) + HF parity tests | ✅ done (CPU fp32; fp16 GPU pending) |
 | M2 | Paged KV cache: BlockAllocator, BlockTable (CoW fork), Triton decode kernel + reference | ✅ CPU parts done; ⏳ GPU kernel tests not yet run |
-| M3 | Sampler, scheduler (continuous batching, preemption), sync + async engine | ⏭ next |
-| M4 | OpenAI-compatible FastAPI server (SSE streaming, /metrics), Docker | ☐ |
+| M3 | Sampler, scheduler (continuous batching, preemption), sync + async engine | ✅ done (CPU) |
+| M4 | OpenAI-compatible FastAPI server (SSE streaming, /metrics), Docker | ⏭ next |
 | M5 | Speculative decoding (draft cache, multi-query verify, rejection sampling, rollback) | ☐ |
 | M6 | Benchmarks vs vLLM + ablations + profile (GPU required) | ☐ |
 | M7 | README, design.md, RESULTS.md, RESUME.md | ☐ |
@@ -83,19 +83,33 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
   memory profiling) and fp16 HF parity. **The Triton code has never been compiled.**
   Expect possible first-run fixes.
 
+### M3 — sampler, continuous batching, async engine
+- `engine/sequence.py`: SamplingParams (validated), Sequence (WAITING/RUNNING/PREEMPTED/
+  FINISHED, finish reasons with OpenAI mapping, timing for TTFT).
+- `engine/sampler.py`: batched penalty/temperature/top-k/top-p, per-request seeded
+  inverse-CDF sampling, `probs()` for spec decode.
+- `engine/scheduler.py`: FCFS admission with seq/token/block+watermark budgets, separate
+  prefill and decode steps, preempt-newest by recompute, requeue at front.
+- `engine/engine.py`: LLMEngine (model runner, CoW copies, detokenization, stop
+  strings, stats) + AsyncLLMEngine (worker-thread steps, per-request queues, abort on
+  disconnect). `engine/tokenizer.py`: HF tokenizer and chat template only.
+- **Bug found by tests:** admission counted new sequences twice against max_num_seqs.
+- **Evidence (2026-12-03, Mac CPU):** `pytest -m "not slow"`: 49 passed, 46 skipped (GPU).
+  Includes: batched == single-request outputs for greedy and 3 seeded sampling configs;
+  outputs unchanged under forced preemption; scheduler stress test (5 seeds x 150
+  requests, preemptions > 0, all finish, no leaks); chi-square sampling test; repetition
+  penalty == HF's processor; async engine with 6 concurrent streams + a disconnect.
+  Manual run: Qwen2.5-0.5B-Instruct via LLMEngine + chat template, 2 prompts, greedy,
+  tokens identical to HF and EOS stop (script not kept; the parity test covers the same).
+
 ## In progress
 - —
 
-## Next (M3)
-1. `engine/sequence.py`: Sequence/SequenceGroup, states WAITING/RUNNING/PREEMPTED/FINISHED,
-   finish reasons (eos / max_tokens / stop string / abort), SamplingParams.
-2. `engine/sampler.py`: batched greedy/temperature/top-k/top-p/repetition penalty, seeded
-   per-request generators, stop tokens and strings.
-3. `engine/scheduler.py`: FCFS, max_num_seqs and max_num_batched_tokens budgets, admission
-   watermark, preempt-by-recompute of the newest sequence.
-4. `engine/engine.py`: LLMEngine.step() (model runner builds metadata from BlockTables)
-   + AsyncLLMEngine (asyncio loop, per-request streams, abort).
-5. Tests with a mock model (CPU) + tiny real model (CPU): batched == single-request.
+## Next (M4)
+1. `server/api.py`: FastAPI app, POST /v1/completions and /v1/chat/completions (stream via
+   SSE + non-stream), GET /v1/models, /health, /metrics; CLI `python -m miniserve.server.api`.
+2. Tests with the tiny model + httpx (CPU): stream/non-stream shapes, disconnect aborts.
+3. Quickstart in README; Dockerfile already present (GPU-only, untested on Kaggle).
 - **User action whenever convenient:** run `scripts/kaggle_gpu_check.sh` on Kaggle (see
   docs/KAGGLE.md) and share the log. That validates M1 fp16 and M2 kernels.
 

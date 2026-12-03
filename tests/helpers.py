@@ -75,3 +75,42 @@ def hf_greedy(hf_model, prompt: list[int], max_new: int) -> tuple[list[int], tor
         )
         past, logits = out.past_key_values, out.logits[0, -1].float()
     return toks, first_logits
+
+
+# ----------------------------------------------------------------------------- engine helpers
+
+TINY_CFG = {
+    "model_type": "qwen2",
+    "vocab_size": 96,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "max_position_embeddings": 512,
+    "rope_theta": 10000.0,
+    "tie_word_embeddings": True,
+}
+
+
+def tiny_model(seed: int = 0, **overrides) -> TransformerLM:
+    """Random-weight tiny model on CPU (no download), for engine/scheduler tests."""
+    from miniserve.config import ModelConfig
+
+    torch.manual_seed(seed)
+    cfg = ModelConfig.from_dict({**TINY_CFG, **overrides})
+    model = TransformerLM(cfg, max_model_len=512).eval()
+    model.init_rope()
+    return model
+
+
+class CharTokenizer:
+    """Token id i <-> one character, so stop strings are easy to construct in tests."""
+
+    eos_token_ids: set[int] = set()
+
+    def encode(self, text: str) -> list[int]:
+        return [ord(c) - 32 for c in text]
+
+    def decode(self, ids) -> str:
+        return "".join(chr(32 + i) for i in ids)
