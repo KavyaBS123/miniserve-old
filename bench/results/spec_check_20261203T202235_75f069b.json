@@ -1,0 +1,55 @@
+{
+ "env": {
+  "python": "3.11.16",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "torch": "2.15.0",
+  "cuda_available": false,
+  "git_hash": "75f069b",
+  "transformers": "5.25.0"
+ },
+ "config": {
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "draft": "Qwen/Qwen2.5-0.5B-Instruct",
+  "ks": [
+   2,
+   4,
+   6
+  ],
+  "num_prompts": 4,
+  "max_tokens": 48,
+  "device": "cpu",
+  "dtype": "bfloat16",
+  "num_blocks": 256,
+  "out": "bench/results"
+ },
+ "batch_size": 4,
+ "plain_wall_s": 30.094755708996672,
+ "note": "batch of all prompts at once; wall times on CPU are not representative of GPU",
+ "results": [
+  {
+   "k": 2,
+   "greedy_identical": true,
+   "acceptance_rate": 0.8040540540540541,
+   "mean_tokens_per_step": 2.608108108108108,
+   "wall_s": 112.8705173749986,
+   "speedup_vs_plain": 0.26663079437308235
+  },
+  {
+   "k": 4,
+   "greedy_identical": true,
+   "acceptance_rate": 0.65,
+   "mean_tokens_per_step": 3.6,
+   "wall_s": 93.27843212500011,
+   "speedup_vs_plain": 0.32263359303324735
+  },
+  {
+   "k": 6,
+   "greedy_identical": true,
+   "acceptance_rate": 0.5909090909090909,
+   "mean_tokens_per_step": 4.545454545454546,
+   "wall_s": 89.44635979199666,
+   "speedup_vs_plain": 0.33645590249821933
+  }
+ ],
+ "provenance_note": "Process started 2026-12-03 ~19:5x on code equivalent to commit 261e2b8 (M5); env.git_hash (75f069b) was read at save time after later commits. Engine/spec code is identical between 261e2b8 and 75f069b except profiler labels and ablation flags (off). Device: Apple M1 CPU, bfloat16; wall times/speedups are NOT representative of GPU."
+}

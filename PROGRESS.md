@@ -29,7 +29,7 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
 | M4 | OpenAI-compatible FastAPI server (SSE streaming, /metrics), Docker | ✅ done (Docker untested) |
 | M5 | Speculative decoding (draft cache, multi-query verify, rejection sampling, rollback) | ✅ done (CPU) |
 | M6 | Benchmarks vs vLLM + ablations + profile (GPU required) | 🟡 harness done; ⏳ needs Kaggle run |
-| M7 | README, design.md, RESULTS.md, RESUME.md | ☐ |
+| M7 | README, design.md, RESULTS.md, RESUME.md | ✅ done, except GPU numbers (placeholders marked) |
 
 ## Done
 
@@ -152,18 +152,43 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
   generated. These tiny-model numbers are plumbing checks only and are NOT results
   (not committed). `pytest -m "not slow"`: 78 passed, 50 skipped.
 
+### M5 addendum — real checkpoints
+- `python -m bench.spec_check --device cpu --dtype bfloat16 --ks 2 4 6 --num-prompts 4
+  --max-tokens 48` (Qwen2.5-1.5B-Instruct + 0.5B draft, Mac CPU): greedy identical for
+  all k; acceptance 0.804 / 0.650 / 0.591; tokens per step 2.61 / 3.60 / 4.55; wall-clock
+  speedup 0.27-0.34x (CPU, not representative). File:
+  `bench/results/spec_check_20261203T202235_75f069b.json` (see its `provenance_note`: code
+  == 261e2b8 for every engine file; the hash was recorded at save time; fixed so env is now
+  captured at start).
+
+### M7 — docs
+- README (pitch, mermaid architecture, features, quickstart, measured correctness table,
+  limitations), docs/RESULTS.md (setup, generated-data markers, analysis plan, next
+  optimizations; **no numbers until the GPU run**), docs/RESUME.md (bullets with
+  measured numbers + marked [TBD] placeholders, 60 s pitch, 15 Q&As), design.md complete.
+
+## Definition of Done (as of 2026-12-03)
+
+| # | Item | Status | Evidence |
+|---|---|---|---|
+| 1 | Greedy parity with HF on fixed prompt set | ✅ CPU fp32 / ⏳ GPU fp16 | `test_real_checkpoint_parity`: 0.5B, 20 prompts x 64 tokens, max dlogit 7.6e-5, 0 mismatches. fp16 + 1.5B run in `kaggle_gpu_check.sh` |
+| 2 | Triton kernel matches reference; no block leaks | ⏳ kernel / ✅ leaks | `tests/test_kernels.py` (not run: no CUDA); `test_stress_no_leaks` 3x1,000 lifecycles pass |
+| 3 | Continuous batching with preemption; batched == single | ✅ (CPU) | `test_batched_equals_single_request`, `test_preemption_does_not_change_outputs`, scheduler stress test. The GPU variant runs in the Kaggle check (`test_spec_decode_greedy_on_cuda_matches_plain`, Triton vs reference) |
+| 4 | Spec decode greedy-identical, distribution-preserving, rollback verified | ✅ (CPU, incl. real 1.5B/0.5B) | `tests/test_spec_decode.py` (17 tests), `spec_check_*.json` |
+| 5 | OpenAI-compatible streaming server from one command / Docker | ✅ server / ⏳ Docker | `make serve`; `tests/test_server.py`; manual 0.5B smoke test. Docker image never built |
+| 6 | Reproducible benchmark vs vLLM with plots, raw data, ablations | 🟡 harness ✅ / numbers ⏳ | `bench/`, `scripts/kaggle_bench.sh`; pipeline verified on CPU; no GPU numbers |
+| 7 | README, design.md, RESULTS.md, RESUME.md with honest limitations | 🟡 | All written; GPU numbers are [TBD] placeholders |
+| 8 | CI green on CPU-safe tests | ✅ | GitHub Actions passing since the CI fix (`gh run list`) |
+
 ## In progress
 - —
 
-## Next
-1. **User:** run on Kaggle: `scripts/kaggle_gpu_check.sh`, then `QUICK=1 scripts/kaggle_bench.sh`,
-   then the full `scripts/kaggle_bench.sh` (docs/KAGGLE.md). Bring back bench/results/ +
-   docs/figures/ + docs/RESULTS.md (or paste failures).
-2. Then: fix anything the GPU run exposes, write the RESULTS.md analysis (where time goes
-   from the profile, why vLLM is faster, fraction of vLLM throughput, crossover batch
-   size for spec decoding), and finish M7 (README results table, RESUME.md).
-3. M7 parts that don't need numbers can start now: README architecture diagram, limitations,
-   RESUME.md skeleton with clearly marked placeholders.
+## Next (to close items 1, 2, 6, 7)
+1. **User:** on Kaggle run `scripts/kaggle_gpu_check.sh`, then `QUICK=1 scripts/kaggle_bench.sh`,
+   then the full `scripts/kaggle_bench.sh` (docs/KAGGLE.md). Bring back bench/results/,
+   docs/figures/, docs/RESULTS.md, or paste the failures.
+2. Then: fix whatever the first Triton compile exposes; write the RESULTS.md analysis from
+   the data and profile; fill the [TBD]s in README/RESUME.md from RESULTS.md; tick the DoD.
 
 ## Known issues / decisions pending
 - 1.5B target + 0.5B draft must be confirmed to fit on T4 16 GB with a useful KV cache.

@@ -48,6 +48,7 @@ def main() -> None:
     ap.add_argument("--num-blocks", type=int, default=512)
     ap.add_argument("--out", default="bench/results")
     args = ap.parse_args()
+    env = env_info()  # captured at start so git_hash matches the code that actually ran
     dtype_name = args.dtype or ("float16" if args.device == "cuda" else "bfloat16")
     dtype = getattr(torch, dtype_name)
     max_len, kmax = 1024, max(args.ks)
@@ -100,7 +101,7 @@ def main() -> None:
         )
         print(json.dumps(rows[-1]))
     result = {
-        "env": env_info(),
+        "env": env,
         "config": vars(args) | {"dtype": dtype_name},
         "batch_size": len(prompts),
         "plain_wall_s": t_plain,
