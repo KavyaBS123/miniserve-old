@@ -8,9 +8,9 @@ workloads. No vLLM, HF `generate()` or library KV cache or scheduler is used in 
 engine: the transformer forward pass, block manager, scheduler, sampler and spec decoder
 are all here, in about 2,700 lines of Python and Triton, with about 1,500 lines of tests.
 
-> **Status.** Correctness is verified on CPU (see below). The GPU-only parts (Triton
-> kernel tests, fp16 parity, and all benchmarks against vLLM) are written and runnable
-> in one command, but **have not been run yet**. Until they are, this README has no
+> **Status.** Correctness is verified on CPU, and the Triton kernels are verified on a T4
+> GPU (see below). The benchmarks against vLLM are written and runnable in one command
+> but **have not been run yet**. Until they are, this README has no
 > performance numbers. See [PROGRESS.md](PROGRESS.md) and [docs/KAGGLE.md](docs/KAGGLE.md).
 
 ## Architecture
@@ -90,9 +90,12 @@ All of these were run; logs and commands are in [PROGRESS.md](PROGRESS.md).
 | Spec decode output distribution (chi-square, p=0.001) and acceptance rate vs theory | pass; within 0.01 of the sum of min(p, q) | `tests/test_spec_decode.py` |
 | Client disconnect on a real uvicorn server | request aborted, all blocks freed | `tests/test_server.py` |
 
-CPU-safe suite: **78 tests pass** (also on GitHub Actions). **50 GPU tests** (Triton
-kernels vs reference across head configs, block sizes, ragged lengths; fp16 parity for
-0.5B and 1.5B; spec decode on CUDA) are written and **not yet run**.
+CPU-safe suite: **79 tests pass** (also on GitHub Actions). On a **Kaggle Tesla T4**
+(2026-12-05) the full suite passed, **128 tests including all 50 GPU tests**: Triton
+kernels vs reference across head configs, block sizes and ragged lengths; multi-query
+verify; spec decode on CUDA. fp16 HF parity: logits within 0.06 of HF for 0.5B and 1.5B,
+with 2/20 greedy sequences per model diverging mid-generation. The near-tie check and a
+strict fp32 GPU run are pending a rerun (see design.md, "fp16 parity tolerance").
 
 ## Results vs vLLM
 

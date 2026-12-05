@@ -134,34 +134,72 @@ FIXED_PROMPTS = [
 ]
 
 
+def _margin(vals: torch.Tensor, idx: torch.Tensor, win: int, lose: int) -> float:
+    """logit[win] - logit[lose] from a top-k record; inf if either is outside the top-k
+    (then the two tokens are certainly not a near-tie)."""
+    pos = {int(t): float(v) for v, t in zip(vals.tolist(), idx.tolist(), strict=True)}
+    if win not in pos or lose not in pos:
+        return float("inf")
+    return pos[win] - pos[lose]
+
+
 @pytest.mark.slow
 def test_real_checkpoint_parity():
+    """Greedy parity with HF on 20 prompts x 64 tokens.
+
+    fp32: tight logits and identical greedy sequences. fp16: rounding differs between
+    kernels (fused QKV GEMM, Triton decode vs HF SDPA), so a near-tied argmax can flip and
+    the sequences then diverge. A divergence is accepted ONLY if it is a genuine near-tie:
+    at the first differing step, the two candidate tokens are within `tie_tol` of each
+    other in BOTH HF's and our logits. Any other mismatch fails.
+    """
     cuda = torch.cuda.is_available()
-    dev, dtype = ("cuda", torch.float16) if cuda else ("cpu", torch.float32)
-    # fp32 should match tightly; fp16 tolerance is documented in docs/design.md.
+    dev = "cuda" if cuda else "cpu"
+    dtype_name = os.environ.get("MINISERVE_PARITY_DTYPE", "float16" if cuda else "float32")
+    dtype = getattr(torch, dtype_name)
+    # Documented in docs/design.md ("fp16 parity tolerance").
     atol = 0.15 if dtype == torch.float16 else 2e-3
+    tie_tol = atol
     max_new = 64
 
     tok = transformers.AutoTokenizer.from_pretrained(PARITY_MODEL)
-    hf = transformers.AutoModelForCausalLM.from_pretrained(PARITY_MODEL, torch_dtype=dtype).to(dev)
+    hf = transformers.AutoModelForCausalLM.from_pretrained(PARITY_MODEL, dtype=dtype).to(dev)
     hf.eval()
     ours = TransformerLM.from_pretrained(PARITY_MODEL, dtype=dtype, device=dev, max_model_len=1024)
 
     prompts = [tok(p)["input_ids"] for p in FIXED_PROMPTS]
-    got, our_logits = paged_greedy(ours, prompts, max_new)
-    worst, mismatches = 0.0, []
+    our_top: list = []
+    got, our_logits = paged_greedy(ours, prompts, max_new, topk_out=our_top)
+    worst, ties, bad = 0.0, [], []
     for i, p in enumerate(prompts):
-        ref, ref_logits = hf_greedy(hf, p, max_new)
+        hf_top: list = []
+        ref, ref_logits = hf_greedy(hf, p, max_new, topk_out=hf_top)
         worst = max(worst, (our_logits[i] - ref_logits).abs().max().item())
-        if got[i] != ref:
-            first = next(j for j, (a, b) in enumerate(zip(got[i], ref, strict=False)) if a != b)
-            mismatches.append((i, first))
+        if got[i] == ref:
+            continue
+        j = next(j for j, (a, b) in enumerate(zip(got[i], ref, strict=False)) if a != b)
+        a, b = ref[j], got[i][j]  # HF's choice, our choice
+        hf_m = _margin(*hf_top[j], a, b)
+        our_m = _margin(our_top[j][0][i], our_top[j][1][i], b, a)
+        entry = {"prompt": i, "step": j, "hf_margin": round(hf_m, 4), "our_margin": round(our_m, 4)}
+        (ties if max(hf_m, our_m) <= tie_tol else bad).append(entry)
     print(
-        f"\n[parity] model={PARITY_MODEL} device={dev} dtype={dtype} "
-        f"max|dlogit|={worst:.3e} greedy_mismatches={mismatches}"
+        f"\n[parity] model={PARITY_MODEL} device={dev} dtype={dtype_name} "
+        f"max|dlogit|={worst:.3e} identical={len(prompts) - len(ties) - len(bad)}/{len(prompts)} "
+        f"near_tie_divergences={ties} non_tie_mismatches={bad}"
     )
     assert worst < atol
-    assert not mismatches
+    assert not bad, f"greedy mismatches that are not near-ties: {bad}"
+    if dtype != torch.float16:
+        assert not ties, "fp32 must be token-identical"
+
+
+def test_margin_helper():
+    from tests.test_model_parity import _margin
+
+    vals, idx = torch.tensor([10.0, 9.95, 7.0]), torch.tensor([4, 8, 1])
+    assert abs(_margin(vals, idx, 4, 8) - 0.05) < 1e-6
+    assert _margin(vals, idx, 4, 99) == float("inf")  # outside top-k: not a near-tie
 
 
 def test_per_token_view_equals_multi_query_reference():

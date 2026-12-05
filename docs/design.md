@@ -55,6 +55,23 @@ cast to the activation dtype, and logits are upcast to fp32 before sampling.
 reduction precision has to match where it matters. fp32 logits also keep softmax and
 top-p stable in the sampler.
 
+## fp16 parity tolerance
+
+**fp32 (CPU or GPU):** logits within 2e-3 of HF and greedy sequences token-identical,
+with no exceptions allowed. **fp16 (GPU):** logits within 0.15 of HF. A greedy divergence
+is accepted only if it is a *near-tie*: at the first differing step, the two
+candidate tokens' logits are within 0.15 of each other in **both** HF's and MiniServe's
+output. Any other mismatch fails the test.
+**Why:** fp16 has about 3 significant digits, so a logit near 30 is only resolved to
+about 0.03, and the two implementations round differently (fused QKV GEMM vs three
+GEMMs, Triton decode vs HF's SDPA, different summation orders). When the top two tokens
+are closer than that, either can win, and after one flipped token the continuations
+legitimately differ. Checking the margin in both models' logits, plus requiring exact
+identity in fp32 on the same GPU kernels, separates rounding from real bugs.
+The first Kaggle run (T4, 2026-12-05) found 2/20 divergences per model in fp16 (0.5B at
+steps 20 and 28; 1.5B at steps 25 and 16) with max |dlogit| 0.059 / 0.051. That run
+predates the near-tie check; the rerun records the margins.
+
 ## Lesson: `rope_theta` location (bug found in M1)
 
 Configs written by transformers 5.x store `rope_theta` under `rope_parameters`, not at

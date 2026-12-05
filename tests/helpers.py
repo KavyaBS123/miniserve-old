@@ -26,11 +26,17 @@ def assign_blocks(
 
 
 def paged_greedy(
-    model: TransformerLM, prompts: list[list[int]], max_new: int, block_size: int = 16
+    model: TransformerLM,
+    prompts: list[list[int]],
+    max_new: int,
+    block_size: int = 16,
+    topk_out: list | None = None,
+    k: int = 5,
 ) -> tuple[list[list[int]], torch.Tensor]:
     """Batched greedy generation: one prefill step for all prompts, then batched decode.
 
     Returns (generated token ids per prompt, last-token prefill logits [B, V]).
+    If `topk_out` is a list, appends each step's (values [B, k], indices [B, k]) on CPU.
     """
     dev = model.device
     lens = [len(p) for p in prompts]
@@ -46,6 +52,9 @@ def paged_greedy(
     out: list[list[int]] = [[] for _ in prompts]
     ctx = list(lens)
     for step in range(max_new):
+        if topk_out is not None:
+            v, ix = logits.topk(k, dim=-1)
+            topk_out.append((v.cpu(), ix.cpu()))
         nxt = logits.argmax(-1)
         for i, t in enumerate(nxt.tolist()):
             out[i].append(t)
@@ -60,14 +69,22 @@ def paged_greedy(
 
 
 @torch.inference_mode()
-def hf_greedy(hf_model, prompt: list[int], max_new: int) -> tuple[list[int], torch.Tensor]:
-    """Manual greedy loop on the HF model (its own KV cache; no generate())."""
+def hf_greedy(
+    hf_model, prompt: list[int], max_new: int, topk_out: list | None = None, k: int = 5
+) -> tuple[list[int], torch.Tensor]:
+    """Manual greedy loop on the HF model (its own KV cache; no generate()).
+
+    If `topk_out` is a list, appends each step's (values [k], indices [k]) on CPU.
+    """
     dev = next(hf_model.parameters()).device
     ids = torch.tensor([prompt], device=dev)
     out = hf_model(input_ids=ids, use_cache=True)
     first_logits = out.logits[0, -1].float()
     past, logits, toks = out.past_key_values, first_logits, []
     for _ in range(max_new):
+        if topk_out is not None:
+            v, ix = logits.topk(k)
+            topk_out.append((v.cpu(), ix.cpu()))
         t = int(logits.argmax())
         toks.append(t)
         out = hf_model(

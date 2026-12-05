@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run every GPU-only test (Triton kernels + fp16 HF parity) and save the log.
+# Run every GPU-only test (Triton kernels + HF parity in fp16 and fp32) and save the log.
 # Usage on Kaggle (GPU T4, Internet ON), from a notebook cell:
 #   !cp -r /kaggle/input/<your-dataset>/miniserve /kaggle/working/miniserve   # or git clone
 #   !cd /kaggle/working/miniserve && bash scripts/kaggle_gpu_check.sh
@@ -25,10 +25,13 @@ status=0
 echo "== kernels + CPU suite on GPU box ==" | tee -a "${OUT}.log"
 python -m pytest -q -rs -m "not slow" --junitxml="${OUT}_unit.xml" 2>&1 | tee -a "${OUT}.log" || status=1
 
+for DT in float16 float32; do
 for M in Qwen/Qwen2.5-0.5B-Instruct Qwen/Qwen2.5-1.5B-Instruct; do
-  echo "== HF parity (fp16, CUDA): $M ==" | tee -a "${OUT}.log"
-  MINISERVE_PARITY_MODEL=$M python -m pytest -q -s -m slow tests/test_model_parity.py \
-      --junitxml="${OUT}_parity_$(basename $M).xml" 2>&1 | tee -a "${OUT}.log" || status=1
+  echo "== HF parity ($DT, CUDA): $M ==" | tee -a "${OUT}.log"
+  MINISERVE_PARITY_MODEL=$M MINISERVE_PARITY_DTYPE=$DT python -m pytest -q -s -m slow \
+      tests/test_model_parity.py --junitxml="${OUT}_parity_$(basename $M)_${DT}.xml" \
+      2>&1 | tee -a "${OUT}.log" || status=1
+done
 done
 
 echo "== done (status=$status) -> ${OUT}.log ==" | tee -a "${OUT}.log"

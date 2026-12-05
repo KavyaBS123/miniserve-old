@@ -167,12 +167,26 @@ Update after every milestone: **Done / In progress / Next / Known issues**.
   optimizations; **no numbers until the GPU run**), docs/RESUME.md (bullets with
   measured numbers + marked [TBD] placeholders, 60 s pitch, 15 Q&As), design.md complete.
 
+### First Kaggle GPU run (2026-12-05, `scripts/kaggle_gpu_check.sh` @ 9f91899)
+Env: Tesla T4 (driver 580.178.04), Python 3.13.16, torch 2.11.0+cu130, Triton 3.6.0,
+transformers 5.20.2. Source: log pasted by the user (file
+`bench/results/gpu_check_20261205T130543Z_9f91899.log` stayed on Kaggle).
+- **128 passed** (all 50 GPU tests: Triton decode kernel vs reference over 5 head configs x
+  2 block sizes x 4 seeds, K/V write incl. strided input, multi-query per-token view,
+  Triton vs reference end-to-end greedy, memory profiling, spec decode on CUDA) + CPU suite.
+- **fp16 HF parity:** logits within tolerance (0.5B max|dlogit| 5.859e-02, 1.5B 5.127e-02;
+  atol 0.15), but greedy diverged on 2/20 prompts per model (0.5B: prompt 6 @ step 20,
+  prompt 19 @ 28; 1.5B: prompt 9 @ 25, prompt 16 @ 16), so the test **failed** as written.
+- Response: the test now accepts a divergence only if it is a near-tie in both models
+  (margins recorded), and the GPU check adds a strict fp32 run on CUDA (must be identical).
+  Verified on CPU fp32: 20/20 identical. **Needs a Kaggle rerun.**
+
 ## Definition of Done (as of 2026-12-03)
 
 | # | Item | Status | Evidence |
 |---|---|---|---|
-| 1 | Greedy parity with HF on fixed prompt set | ✅ CPU fp32 / ⏳ GPU fp16 | `test_real_checkpoint_parity`: 0.5B, 20 prompts x 64 tokens, max dlogit 7.6e-5, 0 mismatches. fp16 + 1.5B run in `kaggle_gpu_check.sh` |
-| 2 | Triton kernel matches reference; no block leaks | ⏳ kernel / ✅ leaks | `tests/test_kernels.py` (not run: no CUDA); `test_stress_no_leaks` 3x1,000 lifecycles pass |
+| 1 | Greedy parity with HF on fixed prompt set | ✅ CPU fp32 / 🟡 GPU: logits OK, 2/20 fp16 divergences, near-tie check pending rerun | `test_real_checkpoint_parity`: 0.5B, 20 prompts x 64 tokens, max dlogit 7.6e-5, 0 mismatches. fp16 + 1.5B run in `kaggle_gpu_check.sh` |
+| 2 | Triton kernel matches reference; no block leaks | ✅ | `tests/test_kernels.py`: all GPU tests passed on Kaggle T4 (2026-12-05); `test_stress_no_leaks` 3x1,000 lifecycles pass |
 | 3 | Continuous batching with preemption; batched == single | ✅ (CPU) | `test_batched_equals_single_request`, `test_preemption_does_not_change_outputs`, scheduler stress test. The GPU variant runs in the Kaggle check (`test_spec_decode_greedy_on_cuda_matches_plain`, Triton vs reference) |
 | 4 | Spec decode greedy-identical, distribution-preserving, rollback verified | ✅ (CPU, incl. real 1.5B/0.5B) | `tests/test_spec_decode.py` (17 tests), `spec_check_*.json` |
 | 5 | OpenAI-compatible streaming server from one command / Docker | ✅ server / ⏳ Docker | `make serve`; `tests/test_server.py`; manual 0.5B smoke test. Docker image never built |
