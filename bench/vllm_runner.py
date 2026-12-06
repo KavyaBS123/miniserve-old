@@ -8,18 +8,33 @@ result file.
 
 from __future__ import annotations
 
+import os
 import sys
 
 PINNED_VERSION = "0.9.2"
 
 
 def installed_version() -> str | None:
-    try:
-        import vllm
+    """vLLM version in the interpreter that will run the server (see `vllm_python`)."""
+    import subprocess
 
-        return str(vllm.__version__)
+    try:
+        out = subprocess.run(
+            [vllm_python(), "-c", "import vllm; print(vllm.__version__)"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        return out.stdout.strip().splitlines()[-1]
     except Exception:
         return None
+
+
+def vllm_python() -> str:
+    """Interpreter that has vLLM installed: $VLLM_PYTHON (a separate venv, see
+    scripts/kaggle_bench.sh) or else this interpreter."""
+    return os.environ.get("VLLM_PYTHON") or sys.executable
 
 
 def vllm_cmd(
@@ -38,7 +53,7 @@ def vllm_cmd(
     effect.
     """
     cmd = [
-        sys.executable,
+        vllm_python(),
         "-m",
         "vllm.entrypoints.openai.api_server",
         "--model",

@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import torch
+from torch.autograd import DeviceType
 from torch.profiler import ProfilerActivity, profile
 
 from bench.workloads import fixed
@@ -55,15 +56,31 @@ def main() -> None:
 
     sort_key = "cuda_time_total" if cuda else "cpu_time_total"
     events = prof.key_averages()
-    phases = {e.key: e for e in events if e.key.startswith("miniserve.")}
-    gpu_total_us = sum(e.self_device_time_total for e in events) if cuda else 0.0
+    # key_averages() has two rows per record_function label (a CPU range and a GPU-side
+    # range), and both kernels and the aten ops that launch them carry self device time, so
+    # summing every row's device time double-counts. Count only real GPU kernel events.
+    phases = {
+        e.key: e
+        for e in events
+        if e.key.startswith("miniserve.") and e.device_type == DeviceType.CPU
+    }
+    gpu_total_us = (
+        sum(
+            e.device_time_total
+            for e in prof.events()
+            if e.device_type == DeviceType.CUDA and not e.name.startswith("miniserve.")
+        )
+        if cuda
+        else 0.0
+    )
     lines = [
         f"env: {env_info()}",
         f"workload: batch {args.batch}, {args.in_len} in / {args.out_len} out, greedy",
         f"wall time (profiled): {wall:.2f} s, steps: {engine.num_steps}, "
         f"output tok/s: {args.batch * args.out_len / wall:.1f}",
         f"sum of GPU kernel time: {gpu_total_us / 1e6:.2f} s "
-        f"({gpu_total_us / 1e6 / wall:.0%} of wall time; the rest is GPU idle = CPU/launch overhead)"
+        f"({gpu_total_us / 1e6 / wall:.0%} of profiled wall time; the rest is GPU idle = "
+        f"CPU/launch overhead, inflated by the profiler's own per-op cost)"
         if cuda
         else "no CUDA: CPU-only profile",
         "",

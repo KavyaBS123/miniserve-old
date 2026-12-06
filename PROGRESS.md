@@ -181,6 +181,22 @@ transformers 5.20.2. Source: log pasted by the user (file
   (margins recorded), and the GPU check adds a strict fp32 run on CUDA (must be identical).
   Verified on CPU fp32: 20/20 identical. **Needs a Kaggle rerun.**
 
+### First Kaggle benchmark run (2026-12-05, `QUICK=1 scripts/kaggle_bench.sh` @ f71fc41)
+From the log the user pasted; raw JSON / summary.csv / figures are still on Kaggle (not committed).
+Quick mode = 1 run per point (spec rows: 3 runs), so no error bars yet.
+- MiniServe, fixed 512/512-ish workload: c=1 31.0 tok/s (TPOT p50 32.1 ms); c=16 414.8 tok/s
+  (TPOT 35.2 ms). Chat c=16: 437-441 tok/s over 3 runs.
+- Triton vs PyTorch reference attention: c=16 414.8 vs 63.1 tok/s (TPOT 35 vs 252 ms).
+- Spec decoding (chat, c=1): plain 30.8 tok/s; k=2 23.0, k=4 20.0, k=6 16.6 (all slower).
+  Offline spec_check: greedy identical, acceptance 69/56/45 %, speedup 0.92/0.76/0.62x.
+- Failed: `mini_contiguous`, `mini_static`, `vllm_eager` (argparse rejected a lone
+  `--server-args "--flag"`; fixed with `--server-args=...`), and all vLLM runs (vLLM 0.9.2
+  requires Python < 3.13, Kaggle has 3.13; fixed by installing vLLM into a separate
+  Python 3.12 venv via uv, `VLLM_PYTHON`).
+- Profiler headline "91% GPU busy" was wrong (summed device time over annotation rows and
+  aten ops as well as kernels). The torch table's own total is 2.90 s of kernel time in
+  13.46 s profiled wall. Fixed to count only kernel events; needs a rerun.
+
 ## Definition of Done (as of 2026-12-03)
 
 | # | Item | Status | Evidence |
