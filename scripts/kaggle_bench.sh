@@ -2,6 +2,7 @@
 # Full M6 benchmark on a Kaggle T4. Run from the repo root in a notebook cell:
 #   !cd /kaggle/working/miniserve && bash scripts/kaggle_bench.sh            # full (~3-4 h)
 #   !cd /kaggle/working/miniserve && QUICK=1 bash scripts/kaggle_bench.sh    # smoke test (~20 min)
+#   ONLY_VLLM=1 skips the MiniServe runs (keeps existing results) and runs just the vLLM baseline.
 # Results: bench/results/*.json, bench/results/summary.csv, docs/figures/*.png, docs/RESULTS.md
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -25,6 +26,7 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
 
 run() { echo "== $* =="; "$@" || echo "!! FAILED: $*"; }
 
+if [[ "${ONLY_VLLM:-0}" != "1" ]]; then
 # --- MiniServe main config + ablations (runs before vLLM is installed, on Kaggle's stock torch)
 run $B --server miniserve --tag miniserve --workloads fixed sharegpt $COMMON --poisson-rates 1 4
 run $B --server miniserve --tag mini_reference_attn --workloads fixed $COMMON --server-args="--attn-backend reference"
@@ -38,6 +40,7 @@ for K in 2 4 6; do
 done
 run python -m bench.spec_check --model $MODEL --draft $DRAFT --ks 2 4 6
 run python -m bench.profile_engine --model $MODEL
+fi
 
 # --- vLLM baseline, in its own Python 3.12 venv: vLLM 0.9.2 (last release with the V0 path
 # for the T4's sm75) requires Python < 3.13, and Kaggle ships 3.13. A separate venv also
